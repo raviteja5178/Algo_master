@@ -1,4 +1,4 @@
-"""Tests for the Pine "Pivot Reversal" engine and the trail-only pivot manager."""
+﻿"""Tests for the Pine "Pivot Reversal" engine and the trail-only pivot manager."""
 
 from __future__ import annotations
 
@@ -680,6 +680,48 @@ def test_pine_gate_candle_color_and_rejection_wick(monkeypatch):
     monkeypatch.setattr(s, "PIVOT_PINE_MAX_REJECTION_WICK_PCT", 0.0)
     monkeypatch.setattr(s, "PIVOT_PINE_MAX_REJECTION_WICK_ATR", 0.0)
     assert _pine_gate_reason(ctx, sig_pe, 98.0) is None
+
+
+def test_pine_gate_blocks_stale_signal_at_or_beyond_stop(monkeypatch):
+    import main
+    import config.settings as s
+    from main import _pine_gate_reason, BotContext
+    from strategies.pivot_reversal import PineSignal
+    from market.candle_aggregator import CandleAggregator
+
+    monkeypatch.setattr(s, "PIVOT_NO_ENTRY_BEFORE", "")
+    monkeypatch.setattr(s, "PIVOT_NO_FRIDAY", False)
+    monkeypatch.setattr(s, "PIVOT_NO_NEW_ENTRY_AFTER", "")
+    monkeypatch.setattr(s, "PIVOT_PINE_SKIP_LULLS", False)
+    monkeypatch.setattr(s, "PIVOT_PINE_MAX_CHASE_ATR", 0.0)
+    monkeypatch.setattr(s, "PIVOT_PINE_MAX_RISK_ATR", 0.0)
+    monkeypatch.setattr(s, "PIVOT_PINE_REQUIRE_CANDLE_COLOR", False)
+    monkeypatch.setattr(s, "PIVOT_PINE_MAX_REJECTION_WICK_PCT", 0.0)
+    monkeypatch.setattr(s, "PIVOT_PINE_MAX_REJECTION_WICK_ATR", 0.0)
+    monkeypatch.setattr(s, "PIVOT_PINE_MIN_RISK_ATR", 0.25)
+    monkeypatch.setattr(main, "pivot_day_cap_reason", lambda day, und: None)
+    monkeypatch.setattr(main, "side_block_reason", lambda side, day, und: None)
+    monkeypatch.setattr(main, "now_ist", lambda: datetime(2026, 11, 23, 9, 25, 30))
+    ctx = BotContext.__new__(BotContext)
+    ctx.underlying = "FINNIFTY"
+    ctx.agg_5m = CandleAggregator(5)
+
+    ce = PineSignal(side="CE", bar_ts=datetime(2026, 11, 23, 9, 20), entry=28900.35, stop=28782.35,
+                    risk=118.0, atr=56.0, level=28899.3, source="BAR_CLOSE")
+    pe = PineSignal(side="PE", bar_ts=datetime(2026, 11, 23, 9, 20), entry=100.0, stop=120.0,
+                    risk=20.0, atr=20.0, level=100.0, source="BAR_CLOSE")
+
+    assert "stale" in _pine_gate_reason(ctx, ce, 28782.0)       # below stop
+    assert "stale" in _pine_gate_reason(ctx, ce, 28782.35)      # exactly at stop
+    assert "stale" in _pine_gate_reason(ctx, ce, 28782.65)      # 0.3 pt (< 0.25 x ATR) from stop
+    assert _pine_gate_reason(ctx, ce, 28900.0) is None          # healthy risk
+    assert "stale" in _pine_gate_reason(ctx, pe, 120.5)         # PE above stop
+    assert _pine_gate_reason(ctx, pe, 98.0) is None
+    monkeypatch.setattr(s, "PIVOT_PINE_MIN_RISK_ATR", 0.0)      # ATR-distance check off ...
+    assert _pine_gate_reason(ctx, ce, 28782.65) is None         # ... tiny positive risk passes
+    assert "stale" in _pine_gate_reason(ctx, ce, 28782.35)      # ... but at/beyond stop still blocked
+
+
 
 
 def _carry_engine(carry=True):

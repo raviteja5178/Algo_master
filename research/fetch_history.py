@@ -97,8 +97,7 @@ def main() -> None:
     minute, daily = fetch(start, end, get_spot_token(underlying))
     minute.to_csv(minute_csv, index=False)
     daily.to_csv(daily_csv, index=False)
-    print(f"Wrote {len(minute)} minute bars ({minute.timestamp.dt.date.nunique()} sessions) "
-          f"→ {minute_csv}")
+    print(f"Wrote {len(minute)} minute bars ({minute.timestamp.dt.date.nunique()} sessions) -> {minute_csv}")
     print(f"Wrote {len(daily)} daily bars -> {daily_csv}")
 
 

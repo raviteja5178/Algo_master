@@ -74,7 +74,7 @@ PIVOT_PINE_EMA=50
 PIVOT_ATR_PERIOD=14
 
 # Take breakout entry on real-time tick crossing swing level instead of waiting for bar close
-PIVOT_PINE_TICK_ENTRY=false
+PIVOT_PINE_TICK_ENTRY=true
 
 # Stop Loss Mode: false = structural opposite swing high/low; true = ATR multiplier stop
 PIVOT_PINE_USE_ATR_SL=false
@@ -84,7 +84,7 @@ PIVOT_PINE_ATR_MULT=1.5
 PIVOT_PINE_MAX_RISK_ATR=0
 
 # Signal Guards: Skip entry if price has already chased N x ATR past the swing level
-PIVOT_PINE_MAX_CHASE_ATR=0.5
+PIVOT_PINE_MAX_CHASE_ATR=0
 
 # Reversal Execution: Close active position immediately when opposite Pine signal fires
 PIVOT_PINE_REVERSAL_EXIT=true
@@ -112,7 +112,7 @@ PIVOT_PINE_BACKSTOP_CUSHION=2.5
 PIVOT_MAX_TRADES_PER_DAY=3
 
 # Block new entries after this time (HH:MM format)
-PIVOT_NO_ENTRY_BEFORE=09:20
+PIVOT_NO_ENTRY_BEFORE=09:25
 PIVOT_NO_NEW_ENTRY_AFTER=14:30
 
 # Block entries on Fridays (false = trade Fridays normally)
@@ -137,7 +137,7 @@ PIVOT_PINE_GRID_BE_PCT=0
 PIVOT_PINE_REENTRY =true
 PIVOT_PINE_DAY_RESET=false
 PIVOT_PINE_CARRY=true
-PIVOT_PINE_RESIGNAL=best 
+PIVOT_PINE_RESIGNAL=any 
 
 PIVOT_PINE_REENTRY_MIN_T1_SENSEX=100
 PIVOT_PINE_REENTRY_MIN_T1_NIFTY=70

@@ -1610,6 +1610,16 @@ def _pine_gate_reason(ctx: BotContext, sig: PineSignal, price: float) -> str | N
             if _t1_dist < _min_t1_pts:
                 return (f"re-entry: T1 only {_t1_dist:.0f} pts away "
                         f"(min {_min_t1_pts:.0f} pts for {ctx.underlying})")
+    # Stale bar-close signal: price has already reached the stop (or is a hair away),
+    # e.g. a CE confirmed at 09:25 after the drop that stopped the 09:20 CE out.
+    # Entering would be stopped on the next tick (zero/negative risk) and burn a daily slot.
+    if (sig.side == "CE" and price <= sig.stop) or (sig.side == "PE" and price >= sig.stop):
+        return f"stale: price {price:.2f} already at/beyond stop {sig.stop:.2f}"
+    if atr > 0 and settings.PIVOT_PINE_MIN_RISK_ATR > 0:
+        risk_now = abs(price - sig.stop)
+        if risk_now < settings.PIVOT_PINE_MIN_RISK_ATR * atr:
+            return (f"stale: stop only {risk_now:.1f} pts away "
+                    f"(< {settings.PIVOT_PINE_MIN_RISK_ATR}xATR)")
     if atr > 0:
         # chase: price already ran away from Pine's fill price (max(open, level)
         # for CE, min(open, level) for PE - a gap open is the fill, not a chase)

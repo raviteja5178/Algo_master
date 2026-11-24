@@ -1110,6 +1110,10 @@ PIVOT_PINE_TICK_ENTRY: bool       = _getbool("PIVOT_PINE_TICK_ENTRY", True)
 # Skip signals whose swing stop is wider than N x ATR (0 = off).  A stale swing
 # level can sit 800+ index points away; that is not a tradeable option stop.
 PIVOT_PINE_MAX_RISK_ATR: float    = _getfloat("PIVOT_PINE_MAX_RISK_ATR", 4.0)
+# Skip a stale signal whose stop is already closer than N x ATR to price (0 = off).
+# Price at/beyond the stop is always skipped.  Stops a bar-close entry that fires
+# right after the drop that already hit its stop (0.3-pt risk, instant exit).
+PIVOT_PINE_MIN_RISK_ATR: float    = _getfloat("PIVOT_PINE_MIN_RISK_ATR", 0.25)
 # Skip a (late) bar-close signal when price already ran N x ATR past the level.
 PIVOT_PINE_MAX_CHASE_ATR: float   = _getfloat("PIVOT_PINE_MAX_CHASE_ATR", 0.5)
 # Trail: activates once profit >= ACT_R x risk, then stop = best -/+ MULT x ATR.
