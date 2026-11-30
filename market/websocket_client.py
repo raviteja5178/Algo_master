@@ -50,6 +50,26 @@ _MARKET_CLOSE = (15, 30)
 _INDEX_TOKENS: set[int] = set(INDEX_TOKENS.values())
 
 
+class _TrackedKiteTicker(KiteTicker):
+    """KiteTicker that remembers its Twisted connector (``factory.live_connector``).
+
+    KiteTicker.connect() discards the connector, so a dial that is stuck in the
+    WebSocket handshake can never be torn down: every forced re-dial then leaks one
+    more half-open connection, which eventually blocks new ones for the API key.
+    """
+
+    def _create_connection(self, url, **kwargs):  # type: ignore[no-untyped-def]
+        super()._create_connection(url, **kwargs)
+        factory = self.factory
+        started = factory.startedConnecting
+
+        def _started(connector):  # type: ignore[no-untyped-def]
+            factory.live_connector = connector
+            started(connector)
+
+        factory.startedConnecting = _started
+
+
 class WebSocketClient:
     def __init__(self) -> None:
         self._kite = get_kite()
@@ -70,6 +90,9 @@ class WebSocketClient:
         # Unlike _last_option_tick_time it is never reset by reconnect/close
         # bookkeeping, so it keeps growing while the option feed is truly dead.
         self._last_real_option_tick: float = 0.0
+        # token -> monotonic time of its last real tick (or subscription).  Lets the bot
+        # spot ONE silent option while other tokens keep ticking.
+        self._last_tick_by_token: dict[int, float] = {}
         self._stale_exhausted: bool = False        # True once all reconnect attempts used up
         self._stale_thread: threading.Thread | None = None
         self._running = False
@@ -105,6 +128,14 @@ class WebSocketClient:
             return 0.0
         return time.monotonic() - self._last_real_option_tick
 
+    def _tok_clock(self) -> dict[int, float]:
+        return self.__dict__.setdefault("_last_tick_by_token", {})
+
+    def option_token_age(self, token: int) -> float:
+        """Seconds since *token* last ticked (0.0 when it is not a tracked option token)."""
+        last = self._tok_clock().get(token)
+        return 0.0 if last is None else time.monotonic() - last
+
     @property
     def option_feed_ok(self) -> bool:
         """Return True if option ticks have arrived recently (within 2× STALE_TIMEOUT_SECONDS).
@@ -123,6 +154,7 @@ class WebSocketClient:
             self._option_tokens.add(token)
             self._last_option_tick_time = time.monotonic()
             self._last_real_option_tick = time.monotonic()
+            self._tok_clock()[token] = time.monotonic()
         self._last_tick_time = time.monotonic()
         if self._ticker and self._running:
             # Guard against calling subscribe() before the WebSocket handshake
@@ -160,6 +192,7 @@ class WebSocketClient:
     def remove_token(self, token: int) -> None:
         self._tokens.discard(token)
         self._option_tokens.discard(token)
+        self._tok_clock().pop(token, None)
         if self._ticker and self._running:
             try:
                 self._ticker.unsubscribe([token])
@@ -179,7 +212,7 @@ class WebSocketClient:
         self._tokens.update(tokens)
         # Always read access token fresh from settings — it may have been
         # rotated by auto-auth since the singleton was last created.
-        self._ticker = KiteTicker(
+        self._ticker = _TrackedKiteTicker(
             settings.KITE_API_KEY,
             settings.KITE_ACCESS_TOKEN,
             reconnect_max_delay=_RECONNECT_MAX_DELAY,
@@ -251,11 +284,32 @@ class WebSocketClient:
                     f"{t.root}?api_key={settings.KITE_API_KEY}"
                     f"&access_token={settings.KITE_ACCESS_TOKEN}"
                 )
-                t.stop_retry()   # cancel any pending retry so we never double-dial
-                reactor.callFromThread(t.connect, threaded=True)
+
+                def _redial() -> None:
+                    old = getattr(t, "factory", None)
+                    t.stop_retry()                    # cancel any pending retry timer
+                    self._abort_pending_dial(old)     # ...and the dial still stuck in handshake
+                    t.connect(threaded=True)
+
+                reactor.callFromThread(_redial)       # all Twisted calls on the reactor thread
             log_event(logger, "WEBSOCKET_RECONNECTED", tokens=list(self._tokens))
         except Exception as exc:
             logger.error("WebSocket reconnect failed: %s", exc)
+
+    @staticmethod
+    def _abort_pending_dial(factory) -> None:  # type: ignore[no-untyped-def]
+        """Drop the connection attempt (connecting or half-open) held by *factory*.
+
+        Without this a forced re-dial leaves the previous socket open until the server
+        times it out, so repeated stale cycles pile up connections.
+        """
+        connector = getattr(factory, "live_connector", None)
+        if connector is None:
+            return
+        try:
+            connector.disconnect()
+        except Exception as exc:  # already closed / not connecting — nothing to drop
+            logger.debug("WebSocket pending-dial abort ignored: %s", exc)
 
     # ── Internal callbacks ─────────────────────────────────────────────────────
 
@@ -350,6 +404,7 @@ class WebSocketClient:
             if token in self._option_tokens:
                 self._last_option_tick_time = time.monotonic()
                 self._last_real_option_tick = time.monotonic()
+                self._tok_clock()[token] = time.monotonic()
             for cb in self._ltp_callbacks:
                 try:
                     cb(token, float(ltp))

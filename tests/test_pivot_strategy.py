@@ -619,8 +619,8 @@ class TestPivotTradeManager:
         assert m.on_index_price(1300) == ("EXIT", "PIVOT_TARGET_T3")
 
     def test_peak_fallback_exit_after_advancing(self):
-        # Entry at 1010, T1=1100, max_peak_fallback_pts=50, no chandelier (trail_atr_mult=0)
-        m = _ce_mgr(max_peak_fallback_pts=50.0, trail_atr_mult=0.0)
+        # Entry at 1010, T1=1100, max_peak_fallback_atr=5 (ATR 10 -> 50 pts), no chandelier (trail_atr_mult=0)
+        m = _ce_mgr(max_peak_fallback_atr=5.0, trail_atr_mult=0.0)
         m.on_index_price(1101)   # Reach T1 -> stage='T1', best=1101, stop locked at 1055
         m.on_index_price(1160)   # Advances to 1160 -> best=1160
         # 1160 - 40 = 1120 -> no exit yet (1120 > stop 1055 and pullback 40 < 50)

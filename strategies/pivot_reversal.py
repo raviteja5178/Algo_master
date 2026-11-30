@@ -56,28 +56,70 @@ MINTICK = 0.05  # SENSEX index tick — Pine's syminfo.mintick floor on risk
 
 
 def grid_ladder(levels, side: str, entry: float, atr: float,
-                min_gap_atr: float = 0.0) -> list[float]:
+                min_gap_atr: float = 0.0,
+                band: tuple[float, float, float] | None = None,
+                pad: bool = True) -> list[float]:
     """Every pivot-grid level ahead of ``entry`` in the trade direction, nearest first.
 
     CE -> P/R1..R5 above entry (ascending), PE -> P/S1..S5 below (descending).
     Levels closer than ``min_gap_atr`` x ATR are skipped so a level the price is
     already sitting on is not used as "Target 1".
+
+    ``band`` = (min_gap, max_gap, avg_gap) in index points - the index's NORMAL gap between
+    two pivot levels.  When given, the ladder is normalised (see ``_normalise_ladder``) so an
+    unusually small / large gap on the day does not break the profit-lock relay.
+    ``pad=False`` skips the average-step padding, so an empty result still means "no real
+    pivot level ahead" (used by the re-entry room check).
     """
     names = ("pivot", "r1", "r2", "r3", "r4", "r5", "s1", "s2", "s3", "s4", "s5")
     grid = sorted({float(getattr(levels, n, 0.0) or 0.0) for n in names} - {0.0})
     gap = max(0.0, min_gap_atr) * max(0.0, atr)
+    if band is not None:
+        gap = max(gap, band[0])
     if side == "CE":
-        return [lv for lv in grid if lv >= entry + max(gap, MINTICK)]
-    return sorted((lv for lv in grid if lv <= entry - max(gap, MINTICK)), reverse=True)
+        ahead = [lv for lv in grid if lv >= entry + max(gap, MINTICK)]
+    else:
+        ahead = sorted((lv for lv in grid if lv <= entry - max(gap, MINTICK)), reverse=True)
+    if band is None:
+        return ahead
+    return _normalise_ladder(ahead, side, entry, band, min_levels=3 if pad else 0)
+
+
+def _normalise_ladder(ahead: list[float], side: str, entry: float,
+                      band: tuple[float, float, float], min_levels: int = 3) -> list[float]:
+    """Make every step of the profit-lock ladder 'normal' for the index.
+
+    * a level closer than ``min_gap`` to the previous lock point is dropped (too near),
+    * a step wider than ``max_gap`` gets extra lock points every ``avg_gap`` points,
+    * the ladder is padded with ``avg_gap`` steps until it has ``min_levels`` levels.
+    The first step starts from ``entry`` so the first lock is also never absurdly far.
+    """
+    lo, hi, avg = band
+    sgn = 1.0 if side == "CE" else -1.0
+    out: list[float] = []
+    prev = entry
+    for lv in ahead:
+        if abs(lv - prev) < lo:
+            continue
+        while abs(lv - prev) > hi:
+            prev += sgn * avg
+            out.append(round(prev, 2))
+        out.append(lv)
+        prev = lv
+    while len(out) < min_levels:
+        prev += sgn * avg
+        out.append(round(prev, 2))
+    return out
 
 
 def grid_targets(levels, side: str, entry: float, atr: float,
-                 min_gap_atr: float = 0.0) -> tuple[float, float, float] | None:
+                 min_gap_atr: float = 0.0,
+                 band: tuple[float, float, float] | None = None) -> tuple[float, float, float] | None:
     """Next three pivot-grid levels ahead of ``entry`` (T1, T2, T3).
 
     Returns None when fewer than three levels remain (caller falls back to ATR trail).
     """
-    ahead = grid_ladder(levels, side, entry, atr, min_gap_atr)
+    ahead = grid_ladder(levels, side, entry, atr, min_gap_atr, band)
     return (ahead[0], ahead[1], ahead[2]) if len(ahead) >= 3 else None
 
 
@@ -159,6 +201,7 @@ class PineReversalEngine:
         self._tick_taken: set = set()         # (side, bar_ts) the bot really entered on a tick
         self._extra_used: set = set()         # (side, level) already used by a carry / resignal entry
 
+        self._undo: dict | None = None        # pre-commit state of the last _open (see uncommit)
         self._pos_day: date | None = None     # session in which the current `pos` was opened
         self._day_hi: float | None = None     # running high / low of the current session
         self._day_lo: float | None = None
@@ -433,6 +476,7 @@ class PineReversalEngine:
         self._tick_seen, self._tick_seen_bar = set(), None
         self._tick_taken, self._extra_used = set(), set()
         self._pos_day = None
+        self._undo = None
         self._last_best = {'CE': None, 'PE': None}
         self._day_hi = self._day_lo = self._prev_hi = self._prev_lo = None
         self._ema_prev = self._atr_prev = None
@@ -607,9 +651,34 @@ class PineReversalEngine:
             bar_ts=ts, source=source,
         )
 
+    def uncommit(self, sig: PineSignal) -> bool:
+        """Undo the bar-close commit of ``sig`` (the bot did NOT trade it, e.g. an
+        entry-time gate blocked it).  Re-arms the swing level and restores the virtual
+        position / stop / targets from before the commit, so the level can still fire
+        once the gate opens.  Only the most recent commit can be undone."""
+        u = self._undo
+        if u is None or u["side"] != sig.side or u["ts"] != sig.bar_ts:
+            return False
+        self._undo = None
+        if sig.side == "CE":
+            self.le = True
+        else:
+            self.se = True
+        self.pos, self.v_sl, self.v_t1, self.v_t2 = u["pos"], u["v_sl"], u["v_t1"], u["v_t2"]
+        self._pos_day, self._last_best = u["pos_day"], u["last_best"]
+        self._re_used[sig.side] = u["re_used"]
+        self.reentry = u["reentry"]
+        return True
+
     def _open(self, side: str, entry: float, level: float, atr_val: float,
               ts: datetime, source: str) -> PineSignal:
         """Commit a Pine signal at bar close: flips pos, consumes the arm flag, sets stop/T1/T2."""
+        self._undo = {
+            "side": side, "ts": ts, "pos": self.pos, "v_sl": self.v_sl,
+            "v_t1": self.v_t1, "v_t2": self.v_t2, "pos_day": self._pos_day,
+            "last_best": dict(self._last_best), "re_used": self._re_used[side],
+            "reentry": self.reentry,
+        }
         self._pos_day = ts.date()
         self._last_best = {'CE': None, 'PE': None}   # new swing: previous trade's best no longer applies
         self._re_used[side] = False        # a fresh Pine signal = a new swing

@@ -17,6 +17,7 @@ Ties together all subsystems:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sys
@@ -1184,6 +1185,7 @@ def execute_entry(ctx: BotContext, signal_type: str, sensex_ltp: float,
             grid_buffer=settings.PIVOT_PINE_GRID_BUFFER_ATR * _pv_setup.atr,
             grid_levels=_pv_setup.ladder,
             grid_be_pct=settings.PIVOT_PINE_GRID_BE_PCT,
+            max_peak_fallback_atr=settings.PIVOT_MAX_PEAK_FALLBACK_ATR,
             trail_act_r=settings.PIVOT_PINE_TRAIL_ACT_R,
             trail_mult=settings.PIVOT_PINE_TRAIL_ATR_MULT,
             trail_act_atr=settings.PIVOT_PINE_TRAIL_ACT_ATR,
@@ -1591,7 +1593,8 @@ def _pine_gate_reason(ctx: BotContext, sig: PineSignal, price: float) -> str | N
     if (sig.source == "REENTRY" and settings.PIVOT_PINE_GRID_LOCK
             and ctx.pivot_levels is not None):
         if not grid_ladder(ctx.pivot_levels, sig.side, price, atr,
-                           settings.PIVOT_PINE_GRID_MIN_GAP_ATR):
+                           settings.PIVOT_PINE_GRID_MIN_GAP_ATR,
+                           settings.pivot_grid_gap_band(ctx.underlying), pad=False):
             return "re-entry: no pivot-grid room for T1"
     # In-swing re-entry: require a minimum index-point gap from price to T1.
     # T1 is calculated from the actual re-entry price using the Pine R:R ratio,
@@ -1694,6 +1697,13 @@ def _pine_handle_signal(ctx: BotContext, sig: PineSignal, price: float,
 
     if (reason := _pine_gate_reason(ctx, sig, price)):
         log_event(logger, "PINE_SIGNAL_BLOCKED", side=sig.side, reason=reason)
+        # Blocked only because the entry window has not opened yet: the bot did not trade
+        # it, so un-commit the bar-close signal and keep the swing level armed for later.
+        if (sig.source == "BAR_CLOSE" and reason.startswith("before ")
+                and ctx.pine is not None and ctx.pine.uncommit(sig)):
+            _pine_save_state(ctx)
+            log_event(logger, "PINE_SIGNAL_UNCOMMITTED", side=sig.side, level=sig.level,
+                      reason=reason)
         return
 
     sig_name = f"{sig.side}_PIVOT"
@@ -1712,14 +1722,15 @@ def _pine_handle_signal(ctx: BotContext, sig: PineSignal, price: float,
     if settings.PIVOT_PINE_GRID_LOCK:
         # Pivot-grid floor lock: T1/T2/T3 = next pivot levels in the trade direction;
         # the full ladder is kept so the floor ratchets at every level cleared.
+        _band = settings.pivot_grid_gap_band(ctx.underlying)
         _gt = (grid_targets(ctx.pivot_levels, sig.side, price, sig.atr,
-                            settings.PIVOT_PINE_GRID_MIN_GAP_ATR)
+                            settings.PIVOT_PINE_GRID_MIN_GAP_ATR, _band)
                if ctx.pivot_levels is not None else None)
         if _gt is not None:
             t1, t2, t3 = (round(x, 2) for x in _gt)
             ladder = tuple(round(x, 2) for x in grid_ladder(
                 ctx.pivot_levels, sig.side, price, sig.atr,
-                settings.PIVOT_PINE_GRID_MIN_GAP_ATR))
+                settings.PIVOT_PINE_GRID_MIN_GAP_ATR, _band))
             grid = True
         else:
             log_event(logger, "PINE_GRID_UNAVAILABLE", side=sig.side, price=round(price, 2),
@@ -2269,6 +2280,11 @@ def execute_exit(ctx: BotContext, reason: str = "", exit_ltp: float | None = Non
     exit_price = fill.get("average_price", 0.0)
     filled_qty = fill.get("filled_qty", 0)
     pnl = (exit_price - ctx.entry_price) * filled_qty
+
+    # The option tick feed can lag the real premium (e.g. a dropped feed during a spike),
+    # while the exit fill is a real market price.  The peak can never be below it.
+    if ctx.trailing is not None and exit_price > ctx.trailing.highest_ltp:
+        ctx.trailing.highest_ltp = exit_price
 
     # Determine smart-exit trigger (non-mechanical reasons)
     _SMART_EXITS = {
@@ -2907,36 +2923,75 @@ def _refresh_intraday_regime(ctx: BotContext, *, log: bool = True) -> None:
         logger.debug("Intraday regime compute failed (non-critical): %s", exc)
 
 
-def _rest_option_fallback(ctx: BotContext) -> None:
+def _option_feed_silent(ctx: BotContext) -> bool:
+    """True when this context holds an option whose WebSocket price has gone quiet.
+
+    Per token, not per feed: other tokens (indices, other positions) keep the global
+    feed looking healthy, which used to hide one silent option for ~2 minutes.
     """
-    When the WebSocket option feed is dead, poll the option price over REST and
-    feed it through on_option_ltp so trailing stop, highest LTP and stop-hit
-    checks keep working.  No-op while the feed is healthy.  Never raises.
-    """
-    if (
-        ctx.ws is None
-        or ctx.ws.option_feed_ok
-        or ctx.sm.state != State.POSITION_OPEN
-        or not ctx.tradingsymbol
-    ):
+    ws = ctx.ws
+    if ws is None or ctx.sm.state != State.POSITION_OPEN or not ctx.tradingsymbol:
+        return False
+    if not ws.option_feed_ok:
+        return True
+    token = ctx.instrument_token
+    return bool(token) and ws.option_token_age(token) >= settings.OPTION_FEED_FALLBACK_SECONDS
+
+
+def _rest_option_fallback_batch(ctxs: list[BotContext], hold_lock: bool = True) -> None:
+    """Price every silent held option with ONE ltp() call and feed it through on_option_ltp
+    so trailing stop, highest LTP and stop-hit checks keep working.  Never raises.
+
+    hold_lock=False is for callers already inside the tick handler (the candle callbacks
+    fire from it while it holds the non-reentrant _tick_lock)."""
+    silent = [c for c in ctxs if _option_feed_silent(c)]
+    if not silent:
         return
+    keyed = [(c, option_quote_key(c.tradingsymbol)) for c in silent]
     try:
-        # LIVE mode uses broker._fetch_ltp(); PAPER/SHADOW use Kite directly
-        # because PaperBroker has no _fetch_ltp method.
-        if settings.TRADING_MODE == "LIVE":
-            rest_ltp = ctx.broker._fetch_ltp(
-                ctx.tradingsymbol, option_exchange(ctx.tradingsymbol))
-        else:
-            from broker.kite_client import get_kite as _gk
-            _qrk = option_quote_key(ctx.tradingsymbol)
-            _qr = _gk().quote([_qrk])
-            rest_ltp = float(_qr[_qrk]["last_price"])
-        if rest_ltp and rest_ltp > 0:
-            log_event(logger, "OPTION_LTP_REST_FALLBACK",
-                      underlying=ctx.underlying, symbol=ctx.tradingsymbol, ltp=rest_ltp)
-            on_option_ltp(ctx, rest_ltp)
+        from broker.kite_client import get_kite as _gk
+        prices = _gk().ltp(sorted({k for _, k in keyed}))
     except Exception as exc:
-        logger.warning("REST option LTP fallback failed for %s: %s", ctx.tradingsymbol, exc)
+        logger.warning("REST option LTP fallback failed for %s: %s",
+                       ", ".join(c.tradingsymbol for c in silent), exc)
+        return
+    for c, key in keyed:
+        try:
+            rest_ltp = float(prices[key]["last_price"])
+        except (KeyError, TypeError, ValueError):
+            logger.warning("REST option LTP fallback: no price for %s", key)
+            continue
+        if rest_ltp > 0:
+            with (_tick_lock if hold_lock else contextlib.nullcontext()), log_underlying(c.underlying):
+                if not _option_feed_silent(c):      # a real tick (or exit) won the race
+                    continue
+                log_event(logger, "OPTION_LTP_REST_FALLBACK",
+                          underlying=c.underlying, symbol=c.tradingsymbol, ltp=rest_ltp)
+                try:
+                    on_option_ltp(c, rest_ltp)
+                except Exception as exc:
+                    logger.warning("REST option LTP fallback handler failed for %s: %s",
+                                   c.tradingsymbol, exc)
+
+
+def _rest_option_fallback(ctx: BotContext) -> None:
+    """Single-context entry point for the candle handler (already under _tick_lock)."""
+    _rest_option_fallback_batch([ctx], hold_lock=False)
+
+
+def _start_option_fallback_thread(contexts: dict[str, BotContext]) -> None:
+    """Poll silent held options every OPTION_FALLBACK_POLL_SECONDS (the main loop is 5s)."""
+    ctx_list = list(contexts.values())
+
+    def _loop() -> None:
+        while True:
+            time.sleep(settings.OPTION_FALLBACK_POLL_SECONDS)
+            try:
+                _rest_option_fallback_batch(ctx_list)
+            except Exception:
+                logger.exception("Option REST fallback loop error (continuing).")
+
+    _threading.Thread(target=_loop, daemon=True, name="option-rest-fallback").start()
 
 
 def _make_candle_handler_5m(ctx: BotContext):
@@ -3500,6 +3555,9 @@ def main() -> None:
                     c.underlying, c.instrument_token, c.tradingsymbol,
                 )
 
+        # Silent held option -> batched REST price every ~2s (stops/peak keep working).
+        _start_option_fallback_thread(contexts)
+
         # FALLBACK feed: PaperFeed REST poll across all active underlyings
         shared_paper_feed.on_tick(tick_handler)
         shared_paper_feed.start(fallback=True)   # 5s interval — WebSocket is primary
@@ -3535,13 +3593,6 @@ def main() -> None:
                     fly_runner.tick()
                 except Exception:
                     logger.exception("Expiry fly tick failed (ignored; trading unaffected).")
-
-            # ── Dead option feed: poll REST every loop so stops keep working ──
-            # (the candle handler only runs every 5 minutes — far too slow for a stop).
-            for c in contexts.values():
-                if c.sm.state == State.POSITION_OPEN:
-                    with _tick_lock, log_underlying(c.underlying):
-                        _rest_option_fallback(c)
 
             # ── Dead-feed detection: warn if no price received during market hours ──
             now_mono = time.monotonic()

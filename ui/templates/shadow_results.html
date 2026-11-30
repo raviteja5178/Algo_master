@@ -973,7 +973,11 @@ function openDrawer(idx) {
   const t = _allTrades[idx];
   if (!t) return;
   const pnl      = t.realized_pnl != null ? t.realized_pnl : null;
-  const pnlText  = pnl != null ? (pnl >= 0 ? '+' : '') + pnl.toFixed(2) + ' pts' : '—';
+  // realized_pnl is premium difference x quantity (rupees); show per-unit pts like the table, plus the rupee amount
+  const pnlPts   = pnl != null ? pnl / (t.quantity || 1) : null;
+  const pnlText  = pnl != null
+    ? (pnlPts >= 0 ? '+' : '') + pnlPts.toFixed(2) + ' pts (' + (pnl >= 0 ? '+' : '-') + '₹' + Math.abs(pnl).toFixed(2) + ')'
+    : '—';
   const pnlColor = pnl == null ? 'var(--muted)' : pnl > 0 ? 'var(--green)' : 'var(--red)';
   const duration = durationStr(t.entry_time, t.exit_time);
   const rrRatio  = (t.sl_points && t.target_points) ? (t.target_points / t.sl_points).toFixed(2) : '—';

@@ -1,4 +1,4 @@
-﻿"""Tests for the Pine "Pivot Reversal" engine and the trail-only pivot manager."""
+"""Tests for the Pine "Pivot Reversal" engine and the trail-only pivot manager."""
 
 from __future__ import annotations
 
@@ -465,6 +465,33 @@ def test_grid_be_state_without_field_loads_as_off():
     obj.__dict__.update(d)
     assert obj.grid_be_pct == 0.0
 
+def test_peak_fallback_exits_in_grid_mode_before_any_level_clears():
+    e = 28165.0
+    m = _grid_mgr("CE", exit_at=0)
+    m.max_peak_fallback_atr = 3.4                                  # ATR 30 -> 102 pts
+    m.on_index_price(e + 110)                                      # peak +110, T1 (+120) not reached
+    assert m.on_index_price(e + 20) is None                        # gave back 90 < 102
+    assert m.on_index_price(e + 5) == ("EXIT", "PIVOT_PEAK_FALLBACK")
+
+
+def test_peak_fallback_inactive_before_threshold_is_reached():
+    e = 28165.0
+    m = _grid_mgr("CE", exit_at=0)
+    m.max_peak_fallback_atr = 3.4                                  # ATR 30 -> 102 pts
+    m.on_index_price(e + 60)                                       # peak only +60 (< 102)
+    assert m.on_index_price(e - 50) is None                        # a 110 pt drop from peak but never armed
+
+
+def test_peak_fallback_state_without_field_loads_as_off():
+    m = _grid_mgr("CE")
+    d = dict(m.__dict__)
+    d.pop("max_peak_fallback_atr", None)
+    obj = PivotTradeManager.__new__(PivotTradeManager)
+    obj.__dict__.update(d)
+    assert obj.max_peak_fallback_atr == 0.0
+
+
+
 
 
 
@@ -862,6 +889,61 @@ def test_bar_close_commits_the_same_signal_and_never_double_trades_after_a_fill(
     assert sig2 is not None and sig2.side == "PE" and sig2.source == "BAR_CLOSE"
     assert eng2.pos == -1 and sig2.stop == sig.stop and sig2.entry == sig.entry
 
+def test_uncommit_restores_the_swing_level_and_virtual_position():
+    eng, candles, bar, ts, ema0 = _short_break_setup()
+    before = (eng.pos, eng.se, eng.le, eng.v_sl, eng.v_t1, eng.v_t2, eng._pos_day, dict(eng._last_best))
+    sig = eng.on_bar_close(list(candles) + [bar])
+    assert sig is not None and sig.source == "BAR_CLOSE" and eng.pos == -1 and eng.se is False
+    assert eng.uncommit(sig) is True                            # bot did not trade it -> roll back
+    assert (eng.pos, eng.se, eng.le, eng.v_sl, eng.v_t1, eng.v_t2, eng._pos_day, dict(eng._last_best)) == before
+    assert eng.uncommit(sig) is False                           # only once
+    # the level is live again: the next tick through it fires a fresh TICK signal
+    tick = eng.on_tick(ema0 - 2, eng.lprice + 5, ts + timedelta(minutes=5))
+    assert tick is not None and tick.side == "PE" and tick.source == "TICK"
+
+
+def test_uncommit_ignores_a_signal_that_is_not_the_latest_commit():
+    eng, candles, bar, ts, _ = _short_break_setup()
+    sig = eng.on_bar_close(list(candles) + [bar])
+    stale = type(sig)(side="CE", entry=sig.entry, stop=sig.stop, risk=sig.risk, atr=sig.atr,
+                      level=sig.level, bar_ts=sig.bar_ts, source="BAR_CLOSE")
+    assert eng.uncommit(stale) is False and eng.pos == -1       # wrong side -> untouched
+    assert eng.uncommit(sig) is True
+
+
+def _handle_signal_ctx(monkeypatch, reason):
+    import main
+    from types import SimpleNamespace
+    eng, candles, bar, ts, _ = _short_break_setup()
+    sig = eng.on_bar_close(list(candles) + [bar])
+    ctx = main.BotContext.__new__(main.BotContext)
+    ctx.underlying = "SENSEX"
+    ctx.pine = eng
+    ctx.sm = SimpleNamespace(state=main.State.IDLE)
+    saved = []
+    monkeypatch.setattr(main, "market_open", lambda: True)
+    monkeypatch.setattr(main, "_pine_gate_reason", lambda c, s, p: reason)
+    monkeypatch.setattr(main, "_pine_save_state", lambda c: saved.append(1))
+    monkeypatch.setattr(main, "claim_signal_atomic", lambda *a, **k: False)   # stop right after the gate
+    return main, ctx, eng, sig, saved
+
+
+def test_time_blocked_bar_close_signal_does_not_use_up_the_swing_level(monkeypatch):
+    main, ctx, eng, sig, saved = _handle_signal_ctx(monkeypatch, "before 09:25")
+    assert eng.pos == -1 and eng.se is False                    # committed by the bar close
+    main._pine_handle_signal(ctx, sig, sig.entry)
+    assert eng.pos == 0 and eng.se is True                      # ... and rolled back by the time block
+    assert saved                                                # rolled-back state persisted
+
+
+def test_other_blocks_keep_the_engine_committed(monkeypatch):
+    for reason in ("after 14:30", "stale: price 1.00 already at/beyond stop 2.00", "lull window"):
+        main, ctx, eng, sig, saved = _handle_signal_ctx(monkeypatch, reason)
+        main._pine_handle_signal(ctx, sig, sig.entry)
+        assert eng.pos == -1 and eng.se is False and not saved, reason
+
+
+
 
 def test_snapshot_carries_extra_used_and_tick_taken():
     eng, last, nxt = _carry_engine()
@@ -871,3 +953,25 @@ def test_snapshot_carries_extra_used_and_tick_taken():
     snap = eng.snapshot()
     assert snap["extra_used"] and snap["tick_taken"]
     assert snap["fp"] != PineReversalEngine(day_reset=False).snapshot()["fp"]
+
+
+def test_peak_fallback_atr_scales_with_atr():
+    e = 28165.0
+    m = _grid_mgr("CE", exit_at=0)                                 # ATR 30
+    m.max_peak_fallback_atr = 1.5                                  # limit = 45 pts
+    m.on_index_price(e + 50)                                       # peak +50 >= 45 -> armed
+    assert m.on_index_price(e + 10) is None                        # gave back 40 < 45
+    assert m.on_index_price(e + 5) == ("EXIT", "PIVOT_PEAK_FALLBACK")
+    m.update_atr(60.0)                                             # live ATR doubles -> limit 90
+    m2 = _grid_mgr("CE", exit_at=0)
+    m2.max_peak_fallback_atr = 1.5
+    m2.update_atr(60.0)
+    m2.on_index_price(e + 100)
+    assert m2.on_index_price(e + 20) is None                       # gave back 80 < 90
+
+
+def test_peak_fallback_atr_zero_is_disabled():
+    e = 28165.0
+    m = _grid_mgr("CE", exit_at=0)
+    m.on_index_price(e + 110)
+    assert m.on_index_price(e + 10) is None

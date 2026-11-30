@@ -1182,9 +1182,48 @@ PIVOT_PINE_GRID_BUFFER_ATR: float = _getfloat("PIVOT_PINE_GRID_BUFFER_ATR", 0.2)
 # Grid break-even: once price has covered this fraction of the way from entry to T1
 # (0.25 = a quarter of the way), move the stop to the entry price.  0 = off (default).
 # Only used with PIVOT_PINE_GRID_LOCK; the first cleared level then takes over as before.
-PIVOT_PINE_GRID_BE_PCT: float     = max(0.0, _getfloat("PIVOT_PINE_GRID_BE_PCT", 0.0))
+PIVOT_PINE_GRID_BE_PCT: float     = max(0.0, _getfloat("PIVOT_PINE_GRID_BE_PCT", 0.50))
+# PIVOT_MAX_PEAK_FALLBACK_ATR: max give-back from the intra-trade peak, as a multiple of the live
+# ATR (0 = disabled).  Scales per index, so NIFTY/FINNIFTY are protected and SENSEX is not stopped early.
+PIVOT_MAX_PEAK_FALLBACK_ATR: float = max(0.0, _getfloat("PIVOT_MAX_PEAK_FALLBACK_ATR", 0.0))
+
 # Grid levels closer than this x ATR to the entry are skipped as targets.
 PIVOT_PINE_GRID_MIN_GAP_ATR: float = _getfloat("PIVOT_PINE_GRID_MIN_GAP_ATR", 0.5)
+# ── Grid gap normalisation ───────────────────────────────────────────────────
+# Fibonacci pivot gaps scale with the previous day's range, so on some days the gap between
+# two levels (entry->R1, R1->R2 ...) is unusually big or tiny.  With NORMALIZE on, every gap
+# on the ladder is compared with the index's normal band [MIN, MAX] (index points):
+#   * gap < MIN  -> that level is too near, it is skipped (the next level is used)
+#   * gap > MAX  -> extra profit-lock levels are inserted every AVG points until the
+#                   remaining gap is normal, so the floor still ratchets forward
+#   * ladder shorter than 3 levels is padded with AVG-point steps
+# Defaults come from the 3-year Fibonacci gap study (p10/p90 of the gaps, median for AVG).
+# BANKNIFTY has no study data yet - it uses SENSEX-like values.
+PIVOT_PINE_GRID_NORMALIZE: bool = _getbool("PIVOT_PINE_GRID_NORMALIZE", True)
+PIVOT_PINE_GRID_GAP_MIN_SENSEX:    float = _getfloat("PIVOT_PINE_GRID_GAP_MIN_SENSEX",    100.0)
+PIVOT_PINE_GRID_GAP_MAX_SENSEX:    float = _getfloat("PIVOT_PINE_GRID_GAP_MAX_SENSEX",    400.0)
+PIVOT_PINE_GRID_GAP_AVG_SENSEX:    float = _getfloat("PIVOT_PINE_GRID_GAP_AVG_SENSEX",    250.0)
+PIVOT_PINE_GRID_GAP_MIN_NIFTY:     float = _getfloat("PIVOT_PINE_GRID_GAP_MIN_NIFTY",      35.0)
+PIVOT_PINE_GRID_GAP_MAX_NIFTY:     float = _getfloat("PIVOT_PINE_GRID_GAP_MAX_NIFTY",     125.0)
+PIVOT_PINE_GRID_GAP_AVG_NIFTY:     float = _getfloat("PIVOT_PINE_GRID_GAP_AVG_NIFTY",      75.0)
+PIVOT_PINE_GRID_GAP_MIN_FINNIFTY:  float = _getfloat("PIVOT_PINE_GRID_GAP_MIN_FINNIFTY",   40.0)
+PIVOT_PINE_GRID_GAP_MAX_FINNIFTY:  float = _getfloat("PIVOT_PINE_GRID_GAP_MAX_FINNIFTY",  150.0)
+PIVOT_PINE_GRID_GAP_AVG_FINNIFTY:  float = _getfloat("PIVOT_PINE_GRID_GAP_AVG_FINNIFTY",   80.0)
+PIVOT_PINE_GRID_GAP_MIN_BANKNIFTY: float = _getfloat("PIVOT_PINE_GRID_GAP_MIN_BANKNIFTY", 100.0)
+PIVOT_PINE_GRID_GAP_MAX_BANKNIFTY: float = _getfloat("PIVOT_PINE_GRID_GAP_MAX_BANKNIFTY", 400.0)
+PIVOT_PINE_GRID_GAP_AVG_BANKNIFTY: float = _getfloat("PIVOT_PINE_GRID_GAP_AVG_BANKNIFTY", 250.0)
+
+
+def pivot_grid_gap_band(underlying: str | None = None) -> tuple[float, float, float] | None:
+    """(min, max, avg) normal pivot-gap band in index points, or None when normalisation is off."""
+    if not PIVOT_PINE_GRID_NORMALIZE:
+        return None
+    key = normalize_index_name(underlying if underlying is not None else UNDERLYING)
+    lo = globals().get(f"PIVOT_PINE_GRID_GAP_MIN_{key}", 0.0)
+    hi = globals().get(f"PIVOT_PINE_GRID_GAP_MAX_{key}", 0.0)
+    avg = globals().get(f"PIVOT_PINE_GRID_GAP_AVG_{key}", 0.0)
+    return (lo, hi, avg) if avg > 0 and hi >= lo else None
+
 PIVOT_PINE_REQUIRE_CANDLE_COLOR: bool     = _getbool("PIVOT_PINE_REQUIRE_CANDLE_COLOR", False)
 PIVOT_PINE_MAX_REJECTION_WICK_PCT: float  = _getfloat("PIVOT_PINE_MAX_REJECTION_WICK_PCT", 0.0)
 PIVOT_PINE_MAX_REJECTION_WICK_ATR: float  = _getfloat("PIVOT_PINE_MAX_REJECTION_WICK_ATR", 0.0)
@@ -1307,6 +1346,14 @@ ENABLE_ORDERFLOW_RECORDER: bool            = _getbool("ENABLE_ORDERFLOW_RECORDER
 ORDERFLOW_RECORD_DIR: str                  = _get("ORDERFLOW_RECORD_DIR", "")
 ORDERFLOW_DEPTH_SAMPLE_SECONDS: float      = _getfloat("ORDERFLOW_DEPTH_SAMPLE_SECONDS", 1.0)
 ORDERFLOW_FUT_MIN_DAYS_TO_EXPIRY: int      = _getint("ORDERFLOW_FUT_MIN_DAYS_TO_EXPIRY", 3)
+
+# ── Option-premium REST fallback (silent WebSocket option feed) ───────────────
+# A held option whose WebSocket token has not ticked for OPTION_FEED_FALLBACK_SECONDS is
+# priced over REST instead (ONE batched ltp() call for all such positions) every
+# OPTION_FALLBACK_POLL_SECONDS.  Kite allows ~1 quote/ltp request per second, so the poll
+# interval is floored at 1s.  Keeps highest-LTP / stop-hit data current while the socket recovers.
+OPTION_FEED_FALLBACK_SECONDS: float = max(1.0, _getfloat("OPTION_FEED_FALLBACK_SECONDS", 5.0))
+OPTION_FALLBACK_POLL_SECONDS: float = max(1.0, _getfloat("OPTION_FALLBACK_POLL_SECONDS", 2.0))
 
 # ── Expiry-day iron butterfly (SHADOW only) ───────────────────────────────────
 # Research strategy (research/output/strategy_lab/STRATEGY_REPORT.md): on SENSEX

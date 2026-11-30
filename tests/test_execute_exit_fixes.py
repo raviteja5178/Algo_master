@@ -224,6 +224,36 @@ class TestExecuteExitSLRace:
         assert ctx.sm.state == State.IDLE
 
 
+class TestExitFloorsHighestLtp:
+    """The recorded peak must never be below the exit fill (option feed can lag the real premium)."""
+
+    @staticmethod
+    def _run(exit_fill: float, highest: float) -> float:
+        from main import execute_exit
+
+        ctx = _make_ctx(entry_price=579.85)
+        ctx.trailing = SimpleNamespace(highest_ltp=highest, current_stop=579.85,
+                                       break_even_activated=True, trail_steps_completed=0)
+        ctx.broker.place_sell_order.return_value = {
+            "status": "COMPLETE", "filled_qty": 20, "average_price": exit_fill, "order_id": "X1"}
+        with (
+            patch("main.mark_trade_closed_with_reason") as mock_close,
+            patch("main.notify"),
+            patch("main.log_event"),
+            patch("main._live_event"),
+            patch("main.now_ist", return_value=MagicMock(isoformat=lambda: "2026-11-30T12:49:09")),
+            patch("main.settings") as ms,
+        ):
+            ms.TRADING_MODE = "LIVE"
+            execute_exit(ctx, reason="PIVOT_PEAK_FALLBACK")
+        return mock_close.call_args.kwargs["highest_ltp"]
+
+    def test_stale_peak_is_raised_to_exit_fill(self) -> None:
+        assert self._run(exit_fill=737.85, highest=684.65) == pytest.approx(737.85)
+
+    def test_higher_tracked_peak_is_kept(self) -> None:
+        assert self._run(exit_fill=700.0, highest=735.0) == pytest.approx(735.0)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Bug 2 — Reconciliation loop: POSITION_OPEN → EXIT_PENDING → CLOSED → IDLE
 # ─────────────────────────────────────────────────────────────────────────────

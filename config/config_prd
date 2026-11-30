@@ -20,13 +20,14 @@ ENABLE_LIVE_TRADING=false
 
 # Multi-Instrument Configuration
 UNDERLYING=SENSEX
-ACTIVE_UNDERLYINGS=SENSEX,NIFTY,FINNIFTY
+ACTIVE_UNDERLYINGS=SENSEX,NIFTY,FINNIFTY,BANKNIFTY
 
 # Position & Lot Sizing
 NUM_LOTS=1
 SENSEX_LOT_SIZE=20
 NIFTY_LOT_SIZE=65
 FINNIFTY_LOT_SIZE=60
+BANKNIFTY_LOT_SIZE=30
 
 # Model Option Delta (used to calculate option price & SL triggers from index moves)
 PIVOT_OPTION_DELTA=0.4
@@ -87,7 +88,7 @@ PIVOT_PINE_MAX_RISK_ATR=0
 PIVOT_PINE_MAX_CHASE_ATR=0
 
 # Reversal Execution: Close active position immediately when opposite Pine signal fires
-PIVOT_PINE_REVERSAL_EXIT=true
+PIVOT_PINE_REVERSAL_EXIT=false
 
 # ── 5. Targets, Break-Even & Multi-Stage Trailing Stop (TSL) ──────────────────
 # Virtual Target Milestones (R:R multiples based on initial risk)
@@ -126,12 +127,12 @@ PIVOT_LULL_WINDOWS=11:20-11:55,13:10-13:35
 PIVOT_PINE_REQUIRE_CANDLE_COLOR=false
 PIVOT_PINE_MAX_REJECTION_WICK_PCT=0.0
 PIVOT_PINE_MAX_REJECTION_WICK_ATR=0.0
-KITE_TOKEN_DATE=
 ENABLE_PIVOT_LEVELS=true
 PIVOT_PINE_GRID_LOCK=true
 PIVOT_PINE_GRID_EXIT_AT=0
 PIVOT_PINE_GRID_BUFFER_ATR=0.2
 PIVOT_PINE_GRID_MIN_GAP_ATR=0.5
+PIVOT_MAX_PEAK_FALLBACK_ATR=0
 
 PIVOT_PINE_GRID_BE_PCT=0
 PIVOT_PINE_REENTRY =true
@@ -139,17 +140,25 @@ PIVOT_PINE_DAY_RESET=false
 PIVOT_PINE_CARRY=true
 PIVOT_PINE_RESIGNAL=any 
 
-PIVOT_PINE_REENTRY_MIN_T1_SENSEX=100
-PIVOT_PINE_REENTRY_MIN_T1_NIFTY=70
-PIVOT_PINE_REENTRY_MIN_T1_FINNIFTY=80
-PIVOT_PINE_REENTRY_MIN_T1_BANKNIFTY=80
+PIVOT_PINE_REENTRY_MIN_T1_SENSEX=150
+PIVOT_PINE_REENTRY_MIN_T1_NIFTY=80
+PIVOT_PINE_REENTRY_MIN_T1_FINNIFTY=120
+PIVOT_PINE_REENTRY_MIN_T1_BANKNIFTY=150
+
+# ── Option-premium REST fallback (silent WebSocket option feed) ───────────────
+# A held option whose WebSocket token has not ticked for this many seconds is
+# priced over REST instead (ONE batched ltp() call across all such positions)
+# every OPTION_FALLBACK_POLL_SECONDS.  Keeps trailing stops and peak LTP current
+# while the socket recovers.  Floor: 1.0s.
+OPTION_FEED_FALLBACK_SECONDS=5.0
+OPTION_FALLBACK_POLL_SECONDS=2.0
 
 
 # ── Expiry-day iron butterfly (SHADOW only; refused in LIVE) ──────────────────
 # Sells the ATM straddle and buys wings on SENSEX expiry day; see
 # research/output/strategy_lab/STRATEGY_REPORT.md.  Fills are simulated at the
 # real bid/ask and stored for comparison with the model (research.fly_vs_model).
-ENABLE_EXPIRY_FLY=true
+ENABLE_EXPIRY_FLY=false
 FLY_ENTRY_TIME=10:30
 FLY_EXIT_TIME=15:10
 FLY_WING_POINTS=1000
@@ -163,8 +172,8 @@ ENABLE_TRB_STRATEGY=false
 ENABLE_OB_STRATEGY=false
 ENABLE_MOMENTUM_PHASE=false
 ENABLE_VWAP_STRATEGY=false
-ENABLE_CE_VWAP=true
-ENABLE_PE_VWAP=true
+ENABLE_CE_VWAP=false
+ENABLE_PE_VWAP=false
 ENABLE_PDHL_STRATEGY=false
 ENABLE_NATR_STRATEGY=false
 ENABLE_ATR_COPILOT_STRATEGY=false

@@ -72,6 +72,8 @@ class PivotTradeManager:
     # Grid break-even: once price has covered this fraction of the way from entry to T1,
     # move the stop to the entry price (0 = off).  Saved states without it load as off.
     grid_be_pct: float = 0.0
+    # Peak fallback.  Class default keeps older saved states loadable (feature off).
+    max_peak_fallback_atr: float = 0.0   # >0: exit when price gives back this x ATR from the best price
 
     def __init__(
         self,
@@ -100,7 +102,7 @@ class PivotTradeManager:
         trail_act_atr: float = 0.0,
         be_atr: float = 0.0,
         be_buf_atr: float = 0.2,
-        max_peak_fallback_pts: float = 0.0,
+        max_peak_fallback_atr: float = 0.0,
         grid_mode: bool = False,
         grid_exit_at: int = 0,
         grid_buffer: float = 0.0,
@@ -118,7 +120,7 @@ class PivotTradeManager:
         self.be_buf_atr = be_buf_atr
         self.trail_act_r = trail_act_r
         self.trail_mult = trail_mult
-        self.max_peak_fallback_pts = max_peak_fallback_pts
+        self.max_peak_fallback_atr = max(0.0, float(max_peak_fallback_atr))
         self.side = side
         self.sign = 1 if side == "CE" else -1
         self.entry_index = entry_index
@@ -227,6 +229,19 @@ class PivotTradeManager:
             }.get(self.stage, "PIVOT_TSL_HIT")
             return ("EXIT", reason)
 
+        # Update high-water mark
+        if self._fav(price) > self._fav(self.best_index):
+            self.best_index = price
+        fav_best = self._fav(self.best_index)
+
+        # 1b. peak fallback guard (if price gives back >= max_peak_fallback_atr x live ATR
+        # from the high-watermark).  Active once the trade has developed (moved beyond
+        # INITIAL or reached the limit).
+        fallback = self.max_peak_fallback_atr * self.atr if self.atr > 0 else 0.0
+        if fallback > 0 and (self.stage in ("BE", "T1", "T2", "TRAIL") or fav_best >= fallback):
+            if (fav_best - self._fav(price)) >= fallback:
+                return ("EXIT", "PIVOT_PEAK_FALLBACK")
+
         # Pivot-grid floor lock (Pine trades): the pivot levels ahead of entry form a
         # ladder.  The Pine stop is untouched until the first level prints; every
         # level price then clears flips polarity (resistance -> support for a CE,
@@ -234,42 +249,33 @@ class PivotTradeManager:
         # -/+ buffer.  A pullback to the floor exits the trade.  With grid_exit_at
         # 1..3 the trade also exits outright when that target prints; 0 = ladder only.
         if self.grid_mode:
-            if self._fav(price) > self._fav(self.best_index):
-                self.best_index = price
             if self.grid_exit_at:
                 exit_level = (self.t1, self.t2, self.t3)[self.grid_exit_at - 1]
                 if self._fav(price) >= self._fav(exit_level):
                     return ("EXIT", f"PIVOT_TARGET_T{self.grid_exit_at}")
-            fav_best = self._fav(self.best_index)
             ladder = self.grid_levels or [self.t1, self.t2, self.t3]
             cleared = [lv for lv in ladder if fav_best >= self._fav(lv)]
             moved = False
             if cleared:
-                moved = self._move_stop(cleared[-1] - self.sign * self.grid_buffer,
-                                        "T1" if len(cleared) == 1 else "T2")
+                moved |= self._move_stop(cleared[-1] - self.sign * self.grid_buffer,
+                                         "T1" if len(cleared) == 1 else "T2")
             elif (self.grid_be_pct > 0 and self.stage == "INITIAL"
                   and fav_best >= self.grid_be_pct * self._fav(self.t1)):
-                moved = self._move_stop(self.entry_index, "BE")
-            return ("STOP_MOVED", self.option_stop) if moved else None
+                moved |= self._move_stop(self.entry_index, "BE")
 
-        # 1b. peak fallback guard (if price gives back >= max_peak_fallback_pts from high-watermark)
-        if self.max_peak_fallback_pts > 0 and self.stage in ("BE", "T1", "T2", "TRAIL"):
-            if (self._fav(self.best_index) - self._fav(price)) >= self.max_peak_fallback_pts:
-                return ("EXIT", "PIVOT_PEAK_FALLBACK")
+            return ("STOP_MOVED", self.option_stop) if moved else None
 
         # Trail-only (Pine engine): no fixed target, no break-even, no T1/T2
         # locks.  The initial stop stays until profit reaches trail_act_r x risk,
         # then a wide ATR chandelier ratchets behind the best price.
         if self.trail_only:
-            if self._fav(price) > self._fav(self.best_index):
-                self.best_index = price
-            fav_best = self._fav(self.best_index)
             moved = False
             # Break-even (slightly in profit) once price has run be_atr x ATR.
             if (self.be_atr > 0 and self.stage == "INITIAL"
                     and fav_best >= self.be_atr * self.atr):
                 moved |= self._move_stop(
                     self.entry_index + self.sign * self.be_buf_atr * self.atr, "BE")
+
             # Chandelier trail from the EARLIER of 1R or trail_act_atr x ATR.
             act = self.trail_act_r * self.risk
             if self.trail_act_atr > 0:
@@ -277,6 +283,7 @@ class PivotTradeManager:
             if self.trail_mult > 0 and fav_best >= act:
                 moved |= self._move_stop(
                     self.best_index - self.sign * self.trail_mult * self.atr, "TRAIL")
+
             return ("STOP_MOVED", self.option_stop) if moved else None
 
         # 2. final target T3
