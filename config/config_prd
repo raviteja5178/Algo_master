@@ -20,7 +20,7 @@ ENABLE_LIVE_TRADING=false
 
 # Multi-Instrument Configuration
 UNDERLYING=SENSEX
-ACTIVE_UNDERLYINGS=SENSEX,NIFTY,FINNIFTY,BANKNIFTY
+ACTIVE_UNDERLYINGS=SENSEX,NIFTY
 
 # Position & Lot Sizing
 NUM_LOTS=1
@@ -59,6 +59,9 @@ INITIAL_TARGET_OFFSET_POINTS=50
 TARGET_TRAIL_STEP_POINTS=10
 USE_LIVE_TARGET_ORDER=false
 
+PIVOT_PINE_BLOCK_REGIMES=CHOPPY            # empty = off; can list more, e.g. CHOPPY,MIXED
+PIVOT_PINE_SKIP_RESIGNAL_AFTER_WIN=true
+
 # ── 4. Pine Script v6 Pivot Reversal Engine (Canonical Strategy) ─────────────
 # Enables the Pine Pivot Reversal Engine as the exclusive active strategy
 ENABLE_PIVOT_STRATEGY=true
@@ -75,7 +78,7 @@ PIVOT_PINE_EMA=50
 PIVOT_ATR_PERIOD=14
 
 # Take breakout entry on real-time tick crossing swing level instead of waiting for bar close
-PIVOT_PINE_TICK_ENTRY=true
+PIVOT_PINE_TICK_ENTRY=false
 
 # Stop Loss Mode: false = structural opposite swing high/low; true = ATR multiplier stop
 PIVOT_PINE_USE_ATR_SL=false
@@ -135,15 +138,32 @@ PIVOT_PINE_GRID_MIN_GAP_ATR=0.5
 PIVOT_MAX_PEAK_FALLBACK_ATR=0
 
 PIVOT_PINE_GRID_BE_PCT=0
-PIVOT_PINE_REENTRY =true
+PIVOT_PINE_REENTRY =false
 PIVOT_PINE_DAY_RESET=false
-PIVOT_PINE_CARRY=true
-PIVOT_PINE_RESIGNAL=any 
+PIVOT_PINE_CARRY=false
+PIVOT_PINE_RESIGNAL=best 
 
-PIVOT_PINE_REENTRY_MIN_T1_SENSEX=150
-PIVOT_PINE_REENTRY_MIN_T1_NIFTY=80
-PIVOT_PINE_REENTRY_MIN_T1_FINNIFTY=120
-PIVOT_PINE_REENTRY_MIN_T1_BANKNIFTY=150
+PIVOT_PINE_REENTRY_MIN_T1_SENSEX=250
+PIVOT_PINE_REENTRY_MIN_T1_NIFTY=120
+PIVOT_PINE_REENTRY_MIN_T1_FINNIFTY=200
+PIVOT_PINE_REENTRY_MIN_T1_BANKNIFTY=250
+
+PIVOT_PINE_STOP_COOLDOWN_SECONDS=0  # 0 = off
+PIVOT_PINE_MIN_ADX=0                   # 0 = off
+# Premium profit lock (option premium points), two steps per index.
+# INITIAL: once the option gains this much, lock exactly that gain.
+# Main: if the gain reaches this, the lock moves up to it.
+# The index trail keeps running; exit = premium back at the locked gain, or the trail.
+# 0 turns a step off. Pine trades in SHADOW/LIVE only.
+PIVOT_PREMIUM_LOCK=true
+PIVOT_PREMIUM_LOCK_INITIAL_NIFTY=10
+PIVOT_PREMIUM_LOCK_NIFTY=60
+PIVOT_PREMIUM_LOCK_INITIAL_SENSEX=40
+PIVOT_PREMIUM_LOCK_SENSEX=200
+PIVOT_PREMIUM_LOCK_INITIAL_BANKNIFTY=40
+PIVOT_PREMIUM_LOCK_BANKNIFTY=200
+PIVOT_PREMIUM_LOCK_INITIAL_FINNIFTY=20
+PIVOT_PREMIUM_LOCK_FINNIFTY=100
 
 # ── Option-premium REST fallback (silent WebSocket option feed) ───────────────
 # A held option whose WebSocket token has not ticked for this many seconds is
@@ -152,7 +172,6 @@ PIVOT_PINE_REENTRY_MIN_T1_BANKNIFTY=150
 # while the socket recovers.  Floor: 1.0s.
 OPTION_FEED_FALLBACK_SECONDS=5.0
 OPTION_FALLBACK_POLL_SECONDS=2.0
-
 
 # ── Expiry-day iron butterfly (SHADOW only; refused in LIVE) ──────────────────
 # Sells the ATM straddle and buys wings on SENSEX expiry day; see
