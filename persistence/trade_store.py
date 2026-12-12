@@ -8,6 +8,7 @@ from persistence.models import (
     claim_signal_atomic,
     fetch_active_trade,
     fetch_active_trades,
+    fetch_last_closed_pivot_trade,
     fly_all,
     fly_get,
     fly_insert,
@@ -31,6 +32,7 @@ from persistence.models import (
     record_processed_signal,
     release_entry_slot,
     update_action_status,
+    update_highest_ltp,
     upsert_trade,
 )
 
@@ -39,6 +41,7 @@ __all__ = [
     "upsert_trade",
     "fetch_active_trade",
     "fetch_active_trades",
+    "fetch_last_closed_pivot_trade",
     "fetch_today_realised_pnl",
     "fetch_today_pivot_trade_count",
     "fetch_today_mom_trade_count",
@@ -56,6 +59,7 @@ __all__ = [
     "has_action",
     "record_action",
     "update_action_status",
+    "update_highest_ltp",
     "add_live_order_event",
     "fetch_live_order_events",
     "fetch_live_trades",

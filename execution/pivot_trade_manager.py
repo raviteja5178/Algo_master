@@ -72,6 +72,22 @@ class PivotTradeManager:
     # Grid break-even: once price has covered this fraction of the way from entry to T1,
     # move the stop to the entry price (0 = off).  Saved states without it load as off.
     grid_be_pct: float = 0.0
+    # Two-step level lock.  Step 1 (level cleared): stop = level -/+ buffer, so the run has room.
+    # Step 2: once price has covered this fraction of the way from the cleared level to the NEXT
+    # level, the stop tightens to the level itself.  0 = off.  Old saved states load as off.
+    grid_lock_pct: float = 0.0
+    # Premium profit lock - a layer SEPARATE from the index ladder.  Driven by the OPTION price
+    # (on_option_price): once the premium has gained premium_lock_pts over the entry fill the
+    # profit is locked at exactly that gain; the trade then runs freely (ladder untouched) and
+    # exits only if the premium comes back to the locked gain.  0 = off.  Old saved states: off.
+    premium_lock_pts: float = 0.0
+    premium_lock_armed: bool = False
+    # Stepped premium lock: ascending gains, e.g. [10, 70].  Each step reached locks that gain
+    # (the lock only ever moves up).  premium_lock_pts above is the FIRST step (what enables the
+    # layer); premium_locked_gain is the gain currently locked (0 until the first step arms).
+    # Old saved states load with [] / 0.0 and fall back to the single premium_lock_pts step.
+    premium_lock_steps: list = []
+    premium_locked_gain: float = 0.0
     # Peak fallback.  Class default keeps older saved states loadable (feature off).
     max_peak_fallback_atr: float = 0.0   # >0: exit when price gives back this x ATR from the best price
 
@@ -108,8 +124,17 @@ class PivotTradeManager:
         grid_buffer: float = 0.0,
         grid_levels: Sequence[float] | None = None,
         grid_be_pct: float = 0.0,
+        grid_lock_pct: float = 0.0,
+        premium_lock_pts: float = 0.0,
+        premium_lock_steps: Sequence[float] | None = None,
     ) -> None:
+        _steps = premium_lock_steps if premium_lock_steps else [premium_lock_pts]
+        self.premium_lock_steps = sorted({round(float(x), 2) for x in _steps if x and float(x) > 0})
+        self.premium_lock_pts = self.premium_lock_steps[0] if self.premium_lock_steps else 0.0
+        self.premium_lock_armed = False
+        self.premium_locked_gain = 0.0
         self.grid_be_pct = max(0.0, grid_be_pct)
+        self.grid_lock_pct = min(1.0, max(0.0, grid_lock_pct))
         self.grid_mode = grid_mode
         self.grid_exit_at = min(3, max(0, int(grid_exit_at)))
         self.grid_buffer = max(0.0, grid_buffer)
@@ -206,6 +231,49 @@ class PivotTradeManager:
         if 0 < new_delta <= 1.0:
             self.delta = new_delta
 
+    # ── premium profit lock (call on every OPTION tick) ──────────────────────
+    def on_option_price(self, ltp: float) -> tuple[str, object] | None:
+        """Premium lock layer, independent of the index ladder.
+
+        Returns:
+          ("EXIT", "PIVOT_PREMIUM_LOCK") - premium is back at the locked gain: close now
+          ("STOP_MOVED", option_stop)    - a lock step just armed: raise the broker backstop
+          None                           - nothing to do
+
+        Steps (premium_lock_steps, ascending, e.g. [10, 70]): the first tick whose gain
+        (ltp - option_entry) reaches a step locks that gain; reaching a higher step later
+        raises the lock to it.  From the NEXT tick on, a gain <= the locked gain exits.  While
+        the premium stays above the locked gain nothing happens, so the move can run freely.
+        """
+        steps = self.premium_lock_steps or (
+            [self.premium_lock_pts] if self.premium_lock_pts > 0 else [])
+        if not steps or ltp <= 0:
+            return None
+        gain = ltp - self.option_entry
+        locked = self.premium_locked_gain or (
+            self.premium_lock_pts if self.premium_lock_armed else 0.0)
+        if self.premium_lock_armed and gain <= locked:
+            return ("EXIT", "PIVOT_PREMIUM_LOCK")
+        reached = [x for x in steps if x > locked and gain >= x]
+        if not reached:
+            return None
+        new_lock = max(reached)
+        self.premium_lock_armed = True
+        self.premium_locked_gain = new_lock
+        # Broker disaster backstop: profit side is shrunk by the cushion (same rule as
+        # _option_stop_for) so it never sits above the real lock the software enforces.
+        backstop = max(0.05, round_to_tick(
+            self.option_entry + new_lock / max(1.0, self.hard_sl_cushion)))
+        raised = backstop > self.option_stop
+        if raised:
+            self.option_stop = backstop
+        log_event(logger, "PIVOT_PREMIUM_LOCK_ARMED", side=self.side,
+                  entry=self.option_entry, ltp=ltp, locked_gain=new_lock,
+                  step=f"{steps.index(new_lock) + 1}/{len(steps)}",
+                  lock_price=round(self.option_entry + new_lock, 2),
+                  option_stop=self.option_stop)
+        return ("STOP_MOVED", self.option_stop) if raised else None
+
     # ── main entry point (call on every SENSEX tick) ─────────────────────────
     def on_index_price(self, price: float) -> tuple[str, object] | None:
         """
@@ -257,8 +325,16 @@ class PivotTradeManager:
             cleared = [lv for lv in ladder if fav_best >= self._fav(lv)]
             moved = False
             if cleared:
-                moved |= self._move_stop(cleared[-1] - self.sign * self.grid_buffer,
-                                         "T1" if len(cleared) == 1 else "T2")
+                stage = "T1" if len(cleared) == 1 else "T2"
+                # step 1: level cleared -> floor just behind it (buffer = room to run)
+                moved |= self._move_stop(cleared[-1] - self.sign * self.grid_buffer, stage)
+                # step 2: price has covered grid_lock_pct of the way to the next level
+                # -> tighten the floor to the cleared level itself
+                nxt = ladder[len(cleared)] if len(cleared) < len(ladder) else None
+                if self.grid_lock_pct > 0 and nxt is not None:
+                    span = self._fav(nxt) - self._fav(cleared[-1])
+                    if span > 0 and fav_best >= self._fav(cleared[-1]) + self.grid_lock_pct * span - 1e-6:
+                        moved |= self._move_stop(cleared[-1], stage)
             elif (self.grid_be_pct > 0 and self.stage == "INITIAL"
                   and fav_best >= self.grid_be_pct * self._fav(self.t1)):
                 moved |= self._move_stop(self.entry_index, "BE")

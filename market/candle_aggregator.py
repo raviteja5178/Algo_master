@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Callable
 
@@ -167,6 +168,32 @@ class CandleAggregator:
         """(bucket start, open) of the forming candle, or (None, None)."""
         with self._lock:
             return self._wip_start, self._wip_open
+
+    def repair(self, candles: list[Candle]) -> int:
+        """Overwrite completed candles with authoritative (broker history) ones.
+
+        After a feed outage the tick-built candles can miss part of a bar (wrong
+        high / low / close).  Only bars that are already closed here are touched
+        (the forming bar is left alone) and our own volume is kept.  Returns how
+        many candles were replaced or added.
+        """
+        changed = 0
+        with self._lock:
+            by_ts = {c.timestamp: c for c in self._completed}
+            for c in candles:
+                if (c.timestamp.hour, c.timestamp.minute) < _SESSION_OPEN:
+                    continue
+                if self._wip_start is not None and c.timestamp >= self._wip_start:
+                    continue
+                old = by_ts.get(c.timestamp)
+                if old is None or (old.open, old.high, old.low, old.close) != (
+                        c.open, c.high, c.low, c.close):
+                    by_ts[c.timestamp] = replace(c, volume=old.volume) if old else c
+                    changed += 1
+            if changed:
+                self._completed = deque(sorted(by_ts.values(), key=lambda x: x.timestamp),
+                                        maxlen=_BUFFER)
+        return changed
 
     def seed(self, candles: list[Candle]) -> None:
         """

@@ -301,6 +301,16 @@ def mark_trade_closed_with_reason(
             )
 
 
+def update_highest_ltp(trade_id: str, highest_ltp: float) -> None:
+    """Persist a new intra-trade peak for a still-open trade (never lowers it)."""
+    with _conn() as con:
+        con.execute(
+            "UPDATE trades SET highest_ltp=? WHERE trade_id=? AND status='OPEN' "
+            "AND (highest_ltp IS NULL OR highest_ltp < ?)",
+            (highest_ltp, trade_id, highest_ltp),
+        )
+
+
 def fetch_shadow_trades(date: str | None = None, limit: int = 500) -> list[dict]:
     """
     Return PAPER/SHADOW trades ordered newest-first.
@@ -545,6 +555,26 @@ def fetch_today_pivot_trade_count(day: str, underlying: str | None = None) -> in
             (f"{day}%", f"{day}%", _underlying_like(underlying)),
         ).fetchone()
     return int(row[0]) if row else 0
+
+
+def fetch_last_closed_pivot_trade(day: str, underlying: str | None = None) -> dict | None:
+    """Most recent CLOSED CE_PIVOT / PE_PIVOT trade exited on *day* (YYYY-MM-DD) for one
+    index, or None.  Returns strategy_type, realized_pnl, exit_reason, exit_time."""
+    with _conn() as con:
+        row = con.execute(
+            "SELECT strategy_type, realized_pnl, exit_reason, exit_time FROM trades "
+            "WHERE strategy_type LIKE '%_PIVOT' "
+            "  AND entry_order_id != 'IMPORTED' "
+            "  AND status = 'CLOSED' "
+            "  AND exit_time LIKE ? "
+            "  AND option_symbol LIKE ? "
+            "ORDER BY exit_time DESC LIMIT 1",
+            (f"{day}%", _underlying_like(underlying)),
+        ).fetchone()
+    if not row:
+        return None
+    return {"strategy_type": row[0], "realized_pnl": row[1],
+            "exit_reason": row[2], "exit_time": row[3]}
 
 
 def fetch_today_mom_trade_count(day: str, underlying: str | None = None) -> int:

@@ -180,7 +180,31 @@ def fetch_previous_day_hl(instrument_token: int) -> tuple[float | None, float | 
     pdh = float(prev["high"])
     pdl = float(prev["low"])
     pdc = float(prev["close"])
-    log_event(logger, "PREV_DAY_HL_LOADED", pdh=pdh, pdl=pdl, pdc=pdc, date=str(prev["date"])[:10])
+    src = "daily"
+
+    # Kite's DAILY bar for the NSE indices (NIFTY / BANKNIFTY / FINNIFTY) can carry a bad
+    # high/close (e.g. close == high above the real session high), which skews every pivot
+    # level.  The session's own 1-minute candles (what TradingView plots) are the reference,
+    # so rebuild H/L/C from them and keep the daily bar only as a fallback.
+    try:
+        _d = prev["date"].date() if hasattr(prev["date"], "date") else prev["date"]
+        mins = kite.historical_data(
+            instrument_token=instrument_token,
+            from_date=f"{_d} 09:00:00",
+            to_date=f"{_d} 16:00:00",
+            interval="minute",
+        )
+        if mins:
+            pdh = max(float(m["high"]) for m in mins)
+            pdl = min(float(m["low"]) for m in mins)
+            pdc = float(mins[-1]["close"])
+            src = "1m"
+    except Exception as exc:
+        logger.warning("fetch_previous_day_hl: 1m rebuild failed (%s) - using daily bar", exc)
+
+    log_event(logger, "PREV_DAY_HL_LOADED", pdh=pdh, pdl=pdl, pdc=pdc,
+              date=str(prev["date"])[:10], src=src,
+              daily_h=float(prev["high"]), daily_l=float(prev["low"]), daily_c=float(prev["close"]))
     return pdh, pdl, pdc
 
 

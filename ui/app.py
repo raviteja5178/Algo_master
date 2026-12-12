@@ -1275,6 +1275,19 @@ def api_fvg():
         # Use yesterday (last completed session) as the base for CPR
         prev = completed[-1]
         H, L, C = prev["high"], prev["low"], prev["close"]
+        # CPR + pivot levels use the SAME prior-day H/L/C as the bot: rebuilt from the session's
+        # 1-minute candles (fetch_previous_day_hl), because Kite's DAILY bar for the NSE indices
+        # can carry a bad close/high.  The FVG scan below keeps using the daily candles.
+        try:
+            _pd = prev["date"].date() if hasattr(prev["date"], "date") else prev["date"]
+            mins = kite.historical_data(
+                get_spot_token(_req_idx()), f"{_pd} 09:00:00", f"{_pd} 16:00:00", interval="minute")
+            if mins:
+                H = max(float(m["high"]) for m in mins)
+                L = min(float(m["low"]) for m in mins)
+                C = float(mins[-1]["close"])
+        except Exception:
+            pass   # keep the daily bar
         P  = (H + L + C) / 3
         BC = (H + L) / 2
         TC = 2 * P - BC

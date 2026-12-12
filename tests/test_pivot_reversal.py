@@ -975,3 +975,237 @@ def test_peak_fallback_atr_zero_is_disabled():
     m = _grid_mgr("CE", exit_at=0)
     m.on_index_price(e + 110)
     assert m.on_index_price(e + 10) is None
+
+
+# ── two-step level lock (buffer first, exact level after N% to the next level) ─
+
+def _lock_mgr(side="CE", pct=0.35):
+    e = 64204.1
+    sgn = 1 if side == "CE" else -1
+    lad = [e + sgn * 16, e + sgn * 193, e + sgn * 480, e + sgn * 684]     # R1, R2, R3, R4 (or S1..S4)
+    m = PivotTradeManager(
+        side, e, e - sgn * 354, lad[0], lad[1], lad[2], 85.0, 1290.0,
+        delta=0.5, hard_sl_cushion=2.5, max_sl_pct=0.5, signal_risk=354.0,
+        grid_mode=True, grid_exit_at=0, grid_buffer=17.0, grid_levels=lad, grid_lock_pct=pct,
+    )
+    return m, e, sgn, lad
+
+
+def test_lock_step1_level_cleared_stop_is_level_minus_buffer():
+    m, e, sgn, lad = _lock_mgr("CE")
+    m.on_index_price(lad[0] + 5)                                   # R1 just cleared
+    assert m.stop_index == pytest.approx(lad[0] - 17.0)
+
+
+def test_lock_step2_after_35pct_to_next_level_stop_moves_to_the_level():
+    m, e, sgn, lad = _lock_mgr("CE")
+    span = lad[1] - lad[0]
+    m.on_index_price(lad[0] + 0.34 * span)
+    assert m.stop_index == pytest.approx(lad[0] - 17.0)           # not yet 35%
+    m.on_index_price(lad[0] + 0.35 * span)
+    assert m.stop_index == pytest.approx(lad[0])                  # exactly R1
+
+
+def test_lock_relays_to_next_level_and_repeats_for_every_stage():
+    m, e, sgn, lad = _lock_mgr("CE")
+    m.on_index_price(lad[1] + 2)                                   # R2 cleared
+    assert m.stop_index == pytest.approx(lad[1] - 17.0)           # buffer again, room to run
+    m.on_index_price(lad[1] + 0.4 * (lad[2] - lad[1]))
+    assert m.stop_index == pytest.approx(lad[1])                  # then exactly R2
+    m.on_index_price(lad[2] + 1)
+    assert m.stop_index == pytest.approx(lad[2] - 17.0)
+    assert m.on_index_price(lad[2] - 20) == ("EXIT", "PIVOT_TSL_HIT")
+
+
+def test_lock_works_for_pe_mirror():
+    m, e, sgn, lad = _lock_mgr("PE")
+    m.on_index_price(lad[0] - 5)
+    assert m.stop_index == pytest.approx(lad[0] + 17.0)
+    m.on_index_price(lad[0] - 0.36 * (lad[0] - lad[1]))
+    assert m.stop_index == pytest.approx(lad[0])
+
+
+def test_lock_pullback_to_buffer_floor_before_step2_still_holds():
+    m, e, sgn, lad = _lock_mgr("CE")
+    m.on_index_price(lad[0] + 10)
+    assert m.on_index_price(lad[0] - 10) is None                   # inside the buffer: run allowed
+    assert m.on_index_price(lad[0] - 20) == ("EXIT", "PIVOT_TSL_HIT")
+
+
+def test_lock_off_keeps_buffer_floor_and_old_state_loads_off():
+    m, e, sgn, lad = _lock_mgr("CE", pct=0.0)
+    m.on_index_price(lad[0] + 0.9 * (lad[1] - lad[0]))
+    assert m.stop_index == pytest.approx(lad[0] - 17.0)
+    d = dict(m.__dict__)
+    d.pop("grid_lock_pct", None)
+    obj = PivotTradeManager.__new__(PivotTradeManager)
+    obj.__dict__.update(d)
+    assert obj.grid_lock_pct == 0.0
+
+
+def test_keep_near_makes_a_close_level_the_first_lock_point():
+    from strategies.pivot_reversal import grid_ladder
+    lv = compute_pivot_levels(64229.4, 63478.75, 64091.6)          # BANKNIFTY 30-Nov session
+    band = (100.0, 400.0, 250.0)
+    assert grid_ladder(lv, "CE", 64204.1, 85.0, 0.5, band)[0] == lv.r2          # R1 (16 pts away) dropped
+    assert grid_ladder(lv, "CE", 64204.1, 85.0, 0.5, band, keep_near=True)[:2] == [lv.r1, lv.r2]
+
+
+# ── premium profit lock (separate layer from the pivot-level ladder) ──────────
+
+def _plock_mgr(side="CE", lock=200.0, entry=1290.0):
+    e = 64204.1
+    sgn = 1 if side == "CE" else -1
+    lad = [e + sgn * 16, e + sgn * 193, e + sgn * 480]
+    return PivotTradeManager(
+        side, e, e - sgn * 354, lad[0], lad[1], lad[2], 85.0, entry,
+        delta=0.5, hard_sl_cushion=2.5, max_sl_pct=0.5, signal_risk=354.0,
+        grid_mode=True, grid_exit_at=0, grid_buffer=17.0, grid_levels=lad,
+        grid_lock_pct=0.35, premium_lock_pts=lock,
+    )
+
+
+def test_premium_lock_arms_at_gain_and_exits_exactly_at_locked_gain():
+    m = _plock_mgr()
+    assert m.on_option_price(1489.0) is None                       # +199 : not yet
+    assert m.premium_lock_armed is False
+    r = m.on_option_price(1490.0)                                  # +200 : armed, backstop raised
+    assert m.premium_lock_armed is True and r[0] == "STOP_MOVED"
+    assert m.option_stop >= 1290.0 + 200.0 / 2.5 - 0.05           # backstop is a profit, below the lock
+    assert m.on_option_price(1650.0) is None                       # runs freely above the lock
+    assert m.on_option_price(1491.0) is None                       # +201 still above the lock
+    assert m.on_option_price(1490.0) == ("EXIT", "PIVOT_PREMIUM_LOCK")   # back to +200 -> out
+
+
+def test_premium_lock_is_not_a_trailing_stop_it_never_tightens_above_the_lock():
+    m = _plock_mgr()
+    m.on_option_price(1800.0)                                      # jumped well past 200 in one tick
+    assert m.on_option_price(1700.0) is None                       # pullback, still above +200: no exit
+    assert m.on_option_price(1500.0) is None
+    assert m.on_option_price(1489.0) == ("EXIT", "PIVOT_PREMIUM_LOCK")
+
+
+def test_premium_lock_off_by_default_and_ignores_bad_ticks():
+    m = _plock_mgr(lock=0.0)
+    assert m.on_option_price(5000.0) is None and m.premium_lock_armed is False
+    m2 = _plock_mgr()
+    assert m2.on_option_price(0.0) is None
+
+
+def test_premium_lock_works_for_pe_too_premium_gain_is_always_ltp_minus_entry():
+    m = _plock_mgr("PE", lock=70.0, entry=80.0)
+    assert m.on_option_price(149.0) is None
+    m.on_option_price(150.0)
+    assert m.on_option_price(150.0) == ("EXIT", "PIVOT_PREMIUM_LOCK")
+
+
+def test_premium_lock_is_independent_of_the_index_ladder():
+    m = _plock_mgr()
+    e = 64204.1
+    # ladder runs: R1 + R2 cleared, stop ratchets - premium lock untouched, still unarmed
+    m.on_index_price(e + 200)
+    assert m.premium_lock_armed is False and m.stage in ("T1", "T2")
+    # premium arms later; the ladder stop does not change because of it
+    stop_before = m.stop_index
+    m.on_option_price(1500.0)
+    assert m.premium_lock_armed is True and m.stop_index == stop_before
+    # and the index ladder still exits on its own
+    assert m.on_index_price(m.stop_index - 5) == ("EXIT", "PIVOT_TSL_HIT")
+
+
+def test_premium_lock_old_saved_state_loads_off():
+    m = _plock_mgr()
+    d = dict(m.__dict__)
+    d.pop("premium_lock_pts", None)
+    d.pop("premium_lock_armed", None)
+    d.pop("premium_lock_steps", None)      # stepped-lock fields did not exist in old states
+    d.pop("premium_locked_gain", None)
+    obj = PivotTradeManager.__new__(PivotTradeManager)
+    obj.__dict__.update(d)
+    assert obj.premium_lock_pts == 0.0 and obj.premium_lock_armed is False
+    assert obj.on_option_price(9999.0) is None
+
+
+def test_premium_lock_survives_save_and_load_while_armed(tmp_path, monkeypatch):
+    import execution.pivot_trade_manager as ptm
+    monkeypatch.setattr(ptm, "_STATE_FILE", tmp_path / "p.json")
+    m = _plock_mgr()
+    m.on_option_price(1500.0)
+    m.save("T1")
+    n = PivotTradeManager.load("T1")
+    assert n.premium_lock_armed is True and n.premium_lock_pts == 200.0
+    assert n.on_option_price(1490.0) == ("EXIT", "PIVOT_PREMIUM_LOCK")
+
+
+def test_premium_lock_per_index_values_from_settings():
+    from config import settings as S
+    assert S.pivot_premium_lock_pts("SENSEX") == 200.0
+    assert S.pivot_premium_lock_pts("BANKNIFTY") == 200.0
+    assert S.pivot_premium_lock_pts("NIFTY") == 70.0
+    assert S.pivot_premium_lock_pts("FINNIFTY") == 120.0
+
+
+# ── tick preview EMA buffer + candle repair after a feed outage ───────────────
+
+def _preview_engine(buf):
+    eng, candles = _armed_engine()
+    eng.tick_ema_buf_atr = buf
+    eng.pos = 0
+    eng.se = True
+    eng.lprice = candles[-1].close - 50
+    eng.hprice = candles[-1].close + 300
+    ts = candles[-1].timestamp + timedelta(minutes=5)
+    return eng, candles, ts
+
+
+def test_tick_preview_needs_a_clear_ema_buffer_not_just_a_brush():
+    eng, candles, ts = _preview_engine(buf=0.25)
+    px = eng.lprice - 5
+    # EMA a hair above price (a wick that only brushes the EMA): below the buffer
+    eng._ema_prev = px + 1.0
+    assert eng.on_tick(px, eng.lprice + 20, ts) is None
+    # EMA a full ATR above price: clearly on the short side -> preview fires
+    eng._ema_prev = px + eng._atr_prev
+    assert eng.on_tick(px, eng.lprice + 20, ts) is not None
+
+
+def test_tick_preview_zero_buffer_keeps_the_old_behaviour():
+    eng, candles, ts = _preview_engine(buf=0.0)
+    px = eng.lprice - 5
+    eng._ema_prev = px + 1.0
+    assert eng.on_tick(px, eng.lprice + 20, ts) is not None
+
+
+def test_rebuild_uses_repaired_candles_but_keeps_what_the_bot_traded():
+    candles = _walk(300, 5)
+    eng = PineReversalEngine()
+    eng.warm_up(candles)
+    marker = ("PE", candles[-1].timestamp)
+    eng._tick_taken.add(marker)
+    eng._extra_used.add(("CE", 123.0))
+    # repair: widen the low of one early bar so swing levels differ from the first build
+    fixed = list(candles)
+    k = len(fixed) - 12
+    c = fixed[k]
+    fixed[k] = Candle(c.timestamp, c.open, c.high, c.low - 500, c.close)
+    reference = PineReversalEngine()
+    reference.warm_up(fixed)
+    eng.rebuild(fixed)
+    assert (eng.hprice, eng.lprice, eng.le, eng.se, eng.pos) == (
+        reference.hprice, reference.lprice, reference.le, reference.se, reference.pos)
+    assert marker in eng._tick_taken and ("CE", 123.0) in eng._extra_used
+
+
+def test_aggregator_repair_replaces_a_partial_bar_and_keeps_the_forming_one():
+    from market.candle_aggregator import CandleAggregator
+    t0 = datetime(2026, 12, 8, 13, 0)
+    agg = CandleAggregator(5)
+    bad = Candle(t0, 100.0, 101.0, 99.5, 100.5, 7)             # tick-built, missed the low
+    agg.seed([bad])
+    good = Candle(t0, 100.0, 101.0, 90.0, 100.5, 0)             # broker history
+    forming = Candle(t0 + timedelta(minutes=5), 1.0, 2.0, 0.5, 1.5, 0)
+    agg.on_tick(100.0, t0 + timedelta(minutes=5, seconds=1))    # opens the forming bucket
+    assert agg.repair([good, forming]) == 1
+    done = agg.get_completed()
+    assert len(done) == 1 and done[0].low == 90.0 and done[0].volume == 7
+    assert agg.repair([good]) == 0                              # idempotent

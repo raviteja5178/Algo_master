@@ -70,6 +70,7 @@ from persistence.trade_store import (
     claim_entry_slot_atomic,
     claim_signal_atomic,
     fetch_active_trade,
+    fetch_last_closed_pivot_trade,
     fetch_today_realised_pnl,
     has_action,
     init_db,
@@ -77,6 +78,7 @@ from persistence.trade_store import (
     mark_trade_closed_with_reason,
     record_action,
     release_entry_slot,
+    update_highest_ltp,
     upsert_trade,
 )
 from risk.safety_manager import SafetyManager
@@ -134,7 +136,7 @@ class BotContext:
         self.sm = StateMachine()
         self.broker = _build_broker()
         self.safety = SafetyManager(self.sm)
-        self.eod = EODManager(self.broker, _TradeStoreFacade())
+        self.eod = EODManager(self.broker, _TradeStoreFacade(self))
 
         # Active trade tracking
         self.trade_id: str | None = None
@@ -153,6 +155,10 @@ class BotContext:
         self.pivot_mgr: PivotTradeManager | None = None
         # Pine "Pivot Reversal" engine (PIVOT_PINE_MODE) — None when disabled
         self.pine: PineReversalEngine | None = None
+        # Feed-outage guard for the Pine tick preview (see _pine_on_tick / _pine_repair_candles)
+        self._last_idx_tick_mono: float = 0.0
+        self._pine_repair_due: bool = False
+        self._pine_repair_try_mono: float = 0.0
 
         # Last known spot index LTP (updated by every tick)
         self.spot_ltp: float = 0.0
@@ -272,9 +278,13 @@ class BotContext:
         self.ai_regime: str = "UNKNOWN"
 
         # Intraday rule-based regime (TRENDING/CHOPPY/MIXED + volatile overlay).
-        # Refreshed on every closed 5m candle; observational only (dashboard +
-        # trades.smart_entry_flags) — never read by entry/exit logic.
+        # Refreshed on every closed 5m candle; shown on the dashboard, stored in
+        # trades.smart_entry_flags, and its ADX gates Pine entries (PIVOT_PINE_MIN_ADX).
         self.intraday_regime: dict | None = None
+
+        # Last stop-type exit on this underlying: (time, reason). Read by the Pine
+        # stop-out cooldown gate (PIVOT_PINE_STOP_COOLDOWN_SECONDS).
+        self.last_stop_exit: tuple[datetime, str] | None = None
 
     @property
     def sensex_ltp(self) -> float:
@@ -321,10 +331,20 @@ class BotContext:
 
 class _TradeStoreFacade:
     """Minimal facade so EODManager can call mark_trade_closed."""
-    @staticmethod
-    def mark_trade_closed(trade_id, exit_price, exit_time, pnl):
+
+    def __init__(self, ctx: "BotContext | None" = None) -> None:
+        self._ctx = ctx
+
+    def mark_trade_closed(self, trade_id, exit_price, exit_time, pnl):
+        # Persist the intra-trade peak too (as execute_exit does); without it the
+        # row keeps the entry price as highest_ltp.  The peak can never be below the fill.
+        trailing = getattr(self._ctx, "trailing", None)
+        highest = None
+        if trailing is not None:
+            highest = max(trailing.highest_ltp, exit_price or 0.0)
         mark_trade_closed_with_reason(trade_id, exit_price, exit_time, pnl,
-                                      exit_reason="EOD_SQUARE_OFF")
+                                      exit_reason="EOD_SQUARE_OFF",
+                                      highest_ltp=highest)
 
 
 # ── Startup ────────────────────────────────────────────────────────────────────
@@ -1185,6 +1205,10 @@ def execute_entry(ctx: BotContext, signal_type: str, sensex_ltp: float,
             grid_buffer=settings.PIVOT_PINE_GRID_BUFFER_ATR * _pv_setup.atr,
             grid_levels=_pv_setup.ladder,
             grid_be_pct=settings.PIVOT_PINE_GRID_BE_PCT,
+            grid_lock_pct=settings.PIVOT_PINE_GRID_LOCK_PCT,
+            # premium lock needs a real option feed: PAPER trades the index as the "option"
+            premium_lock_steps=([] if (settings.TRADING_MODE == "PAPER" or not _pine_trade)
+                                else settings.pivot_premium_lock_steps(ctx.underlying)),
             max_peak_fallback_atr=settings.PIVOT_MAX_PEAK_FALLBACK_ATR,
             trail_act_r=settings.PIVOT_PINE_TRAIL_ACT_R,
             trail_mult=settings.PIVOT_PINE_TRAIL_ATR_MULT,
@@ -1583,6 +1607,37 @@ def _pine_gate_reason(ctx: BotContext, sig: PineSignal, price: float) -> str | N
         return f"after {settings.PIVOT_NO_NEW_ENTRY_AFTER}"
     if settings.PIVOT_PINE_SKIP_LULLS and _is_in_lull_window(now_t, settings.PIVOT_LULL_WINDOWS):
         return "lull window"
+    # Stop-out cooldown: no re-entry or flip right after a stop on this underlying.
+    _cd = settings.PIVOT_PINE_STOP_COOLDOWN_SECONDS
+    _last_stop = getattr(ctx, "last_stop_exit", None)
+    if _cd > 0 and _last_stop is not None:
+        _since = (now_ist() - _last_stop[0]).total_seconds()
+        if 0 <= _since < _cd:
+            return (f"stop cooldown: {_last_stop[1]} {_since:.0f}s ago "
+                    f"(< {_cd}s)")
+    # Trend-strength gate: skip entries while intraday ADX is weak.
+    if settings.PIVOT_PINE_MIN_ADX > 0:
+        _adx = (getattr(ctx, "intraday_regime", None) or {}).get("adx")
+        if _adx is None:
+            log_event(logger, "PINE_ADX_UNAVAILABLE", side=sig.side,
+                      reason="intraday regime has no ADX yet - ADX gate not applied")
+        elif _adx < settings.PIVOT_PINE_MIN_ADX:
+            return f"ADX {_adx:.1f} < {settings.PIVOT_PINE_MIN_ADX:g}"
+    # Regime gate: no entries while the intraday regime is e.g. CHOPPY.
+    _regime = ((getattr(ctx, "intraday_regime", None) or {}).get("regime") or "").upper()
+    if _regime and _regime in settings.PIVOT_PINE_BLOCK_REGIMES:
+        return f"regime {_regime} blocked"
+    # A RESIGNAL is an extra entry in a move this index already traded: if that trade
+    # closed in profit, the move has been banked - do not chase it again.
+    if sig.source == "RESIGNAL" and settings.PIVOT_PINE_SKIP_RESIGNAL_AFTER_WIN:
+        try:
+            _last = fetch_last_closed_pivot_trade(day, ctx.underlying)
+        except Exception as exc:   # DB trouble must not block trading; log and allow
+            logger.warning("RESIGNAL_WIN_CHECK_FAILED: %s", exc)
+            _last = None
+        if _last and (_last.get("realized_pnl") or 0) > 0:
+            return (f"resignal after profitable {(_last.get('strategy_type') or '')[:2]} exit "
+                    f"({_last.get('exit_reason')}, pnl={_last['realized_pnl']:.0f})")
     if (reason := pivot_day_cap_reason(day, ctx.underlying)):
         return reason
     if (reason := side_block_reason(sig.side, day, ctx.underlying)):
@@ -1724,13 +1779,15 @@ def _pine_handle_signal(ctx: BotContext, sig: PineSignal, price: float,
         # the full ladder is kept so the floor ratchets at every level cleared.
         _band = settings.pivot_grid_gap_band(ctx.underlying)
         _gt = (grid_targets(ctx.pivot_levels, sig.side, price, sig.atr,
-                            settings.PIVOT_PINE_GRID_MIN_GAP_ATR, _band)
+                            settings.PIVOT_PINE_GRID_MIN_GAP_ATR, _band,
+                            keep_near=settings.PIVOT_PINE_GRID_KEEP_NEAR)
                if ctx.pivot_levels is not None else None)
         if _gt is not None:
             t1, t2, t3 = (round(x, 2) for x in _gt)
             ladder = tuple(round(x, 2) for x in grid_ladder(
                 ctx.pivot_levels, sig.side, price, sig.atr,
-                settings.PIVOT_PINE_GRID_MIN_GAP_ATR, _band))
+                settings.PIVOT_PINE_GRID_MIN_GAP_ATR, _band,
+                keep_near=settings.PIVOT_PINE_GRID_KEEP_NEAR))
             grid = True
         else:
             log_event(logger, "PINE_GRID_UNAVAILABLE", side=sig.side, price=round(price, 2),
@@ -1778,10 +1835,40 @@ def _pine_restore_state(ctx: BotContext, candles: list[Candle]) -> bool:
     return ctx.pine.restore(snap, candles)
 
 
+def _pine_repair_candles(ctx: BotContext, at_bar_close: bool) -> None:
+    """After a feed outage, replace the tick-built candles with broker history and
+    rebuild Pine's swing levels / EMA / virtual position from them (silent).
+
+    Stays pending (``_pine_repair_due``) until history contains the newest closed bar,
+    so tick previews remain blocked until the engine is back in line with the chart.
+    ``at_bar_close``: the newest closed bar has not been fed to Pine yet, so it is left
+    out of the rebuild and evaluated by the normal on_bar_close call that follows.
+    """
+    ctx._pine_repair_try_mono = time.monotonic()
+    try:
+        hist = fetch_historical_candles(ctx.spot_token, "5minute", days_back=5)
+    except Exception as exc:
+        logger.warning("PINE_REPAIR_FETCH_FAILED: %s", exc)
+        return
+    done = ctx.agg_5m.get_completed()
+    if not done or not hist or hist[-1].timestamp < done[-1].timestamp:
+        log_event(logger, "PINE_CANDLE_REPAIR_PENDING", reason="history lacks the newest closed bar")
+        return
+    changed = ctx.agg_5m.repair(hist)
+    candles = ctx.agg_5m.get_completed()
+    if ctx.pine is not None and candles:
+        ctx.pine.rebuild(candles[:-1] if at_bar_close else candles)
+    ctx._pine_repair_due = False
+    log_event(logger, "PINE_CANDLE_REPAIR", candles_fixed=changed)
+
+
 def _pine_on_bar_close(ctx: BotContext, candles_5m: list[Candle]) -> None:
     """Feed the completed 5m bar to the Pine engine (always, to keep its state)."""
     if ctx.pine is None:
         return
+    if ctx._pine_repair_due:
+        _pine_repair_candles(ctx, at_bar_close=True)
+        candles_5m = ctx.agg_5m.get_completed()
     ctx.pine.bot_flat = ctx.sm.state == State.IDLE
     sig = ctx.pine.on_bar_close(candles_5m)
     _pine_save_state(ctx)
@@ -1797,6 +1884,19 @@ def _pine_on_tick(ctx: BotContext, ltp: float) -> None:
         return
     if not market_open():
         return
+    _now_m = time.monotonic()
+    _last_m, ctx._last_idx_tick_mono = ctx._last_idx_tick_mono, _now_m
+    if _last_m and _now_m - _last_m > settings.PIVOT_PINE_FEED_GAP_SECONDS:
+        ctx._pine_repair_due = True
+        log_event(logger, "PINE_FEED_GAP", seconds=round(_now_m - _last_m, 1),
+                  action="tick previews blocked until candles are repaired at bar close")
+    if ctx._pine_repair_due:
+        # Candles / swing levels may be incomplete after the outage: no preview until the
+        # candles are repaired from broker history (retried every 10 s).
+        if _now_m - ctx._pine_repair_try_mono >= 10.0:
+            _pine_repair_candles(ctx, at_bar_close=False)
+        if ctx._pine_repair_due:
+            return
     ctx.pine.bot_flat = ctx.sm.state == State.IDLE
     bar_ts, bar_open = ctx.agg_5m.wip_snapshot()
     # In-swing re-entry (armed after a floor/trail/BE exit) is tick-driven
@@ -1838,7 +1938,36 @@ def on_option_ltp(ctx: BotContext, ltp: float) -> None:
     # Pivot trades: own engine (driven by SENSEX ticks) — only the broker SL
     # backstop above applies here. Track the option high for reporting.
     if ctx.pivot_mgr is not None:
-        ctx.trailing.highest_ltp = max(ctx.trailing.highest_ltp, ltp)
+        if ltp > ctx.trailing.highest_ltp:
+            ctx.trailing.highest_ltp = ltp
+            # Persist each new peak: pivot trades only write the row on a stop move, so a
+            # trade that never moves its stop (or a restart) would otherwise lose the peak.
+            if ctx.trade_id:
+                try:
+                    update_highest_ltp(ctx.trade_id, ltp)
+                except Exception as exc:
+                    logger.warning("highest_ltp persist failed for %s: %s", ctx.trade_id, exc)
+        # Premium profit lock: separate from the index ladder, driven by the option price.
+        if getattr(ctx.pivot_mgr, "premium_lock_pts", 0.0) > 0:
+            _pl = ctx.pivot_mgr.on_option_price(ltp)
+            if _pl is not None:
+                if _pl[0] == "EXIT":
+                    log_event(logger, "PIVOT_PREMIUM_LOCK_EXIT", ltp=ltp, entry=ctx.entry_price,
+                              locked_gain=(getattr(ctx.pivot_mgr, "premium_locked_gain", 0.0)
+                                           or ctx.pivot_mgr.premium_lock_pts),
+                              stage=ctx.pivot_mgr.stage,
+                              underlying=ctx.underlying)
+                    execute_exit(ctx, reason=str(_pl[1]), exit_ltp=ltp)
+                    return
+                _new_stop = float(_pl[1])           # lock armed -> raise the broker backstop
+                if ctx.stop_order_id and ctx.trailing and _new_stop > ctx.trailing.current_stop:
+                    if not ctx.broker.modify_stop_order(ctx.stop_order_id, _new_stop):
+                        logger.error("Premium lock: failed to modify stop order; entering safety mode.")
+                        ctx.sm.force_halt("premium lock stop modification failed")
+                        notify("BOT_HALTED", reason="premium_lock_stop_modification_failed")
+                        return
+                    ctx.trailing.current_stop = _new_stop
+                ctx.pivot_mgr.save(ctx.trade_id or "")
         # EMA premium give-back: the index trail cannot see the premium shrinking
         # faster than the index (IV crush on a bounce), so also cap the give-back here.
         if (isinstance(ctx.pivot_mgr, EmaTradeManager)
@@ -2000,7 +2129,7 @@ def _resolve_sl_fill_price(ctx: BotContext) -> float:
 # Exits that leave Pine's swing alive and had already banked a floor (never the
 # initial stop).  PIVOT_BE_STOP = break-even, PIVOT_TSL_HIT = grid floor / trail.
 _PINE_REENTRY_EXITS = frozenset({
-    "PIVOT_TSL_HIT", "PIVOT_BE_STOP", "PIVOT_PEAK_FALLBACK",
+    "PIVOT_TSL_HIT", "PIVOT_BE_STOP", "PIVOT_PEAK_FALLBACK", "PIVOT_PREMIUM_LOCK",
     "PIVOT_TARGET_T1", "PIVOT_TARGET_T2", "PIVOT_TARGET_T3",
 })
 
@@ -2184,6 +2313,9 @@ def execute_exit(ctx: BotContext, reason: str = "", exit_ltp: float | None = Non
 
     ctx.sm.transition(State.EXIT_PENDING, reason=reason)
 
+    if (reason or "").upper() in settings.PIVOT_PINE_STOP_COOLDOWN_REASONS:
+        ctx.last_stop_exit = (now_ist(), reason)
+
     # Cancel stop order first — log failure but continue with market sell
     if ctx.stop_order_id:
         if not ctx.broker.cancel_order(ctx.stop_order_id):
@@ -2291,6 +2423,7 @@ def execute_exit(ctx: BotContext, reason: str = "", exit_ltp: float | None = Non
         "EMA_COLLAPSE", "REVERSAL_SIGNAL", "PROFIT_LOCK",
         "TIME_DECAY", "DAILY_LOSS_LIMIT", "PINE_REVERSAL",
         "PIVOT_SL_HIT", "PIVOT_BE_STOP", "PIVOT_TSL_HIT", "PIVOT_TARGET_T2", "PIVOT_TARGET_T3",
+        "PIVOT_PREMIUM_LOCK",
         "EMA_SL_HIT", "EMA_BE_STOP", "EMA_TSL_HIT", "EMA_TARGET",
         "EMA_TRAIL_EMA9", "EMA_TIME_STOP", "EMA_PREMIUM_GIVEBACK",
         "IDX_SL_HIT", "IDX_BE_STOP", "IDX_TSL_HIT", "IDX_TARGET",

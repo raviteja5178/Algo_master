@@ -97,13 +97,17 @@ EXPIRY_SCHEDULE: list[tuple[date, int]] = [
 #   NIFTY     weekly Thursday; NSE moved it to Tuesday on 2025-09-01.
 #   FINNIFTY  weekly Tuesday; weeklies were withdrawn after 2024-11-19 (SEBI one-weekly-
 #             benchmark rule) leaving the monthly (last Tuesday).
+#   BANKNIFTY weekly Wednesday; weeklies withdrawn after 2024-11-19 leaving the monthly
+#             (last Thursday), which NSE moved to the last Tuesday on 2025-09-01.
 EXPIRY_RULES: dict[str, list[tuple[date, int, bool]]] = {
     "SENSEX": [(d, w, False) for d, w in EXPIRY_SCHEDULE],
     "NIFTY": [(date(2000, 1, 1), 3, False), (date(2025, 9, 1), 1, False)],
     "FINNIFTY": [(date(2000, 1, 1), 1, False), (date(2024, 11, 20), 1, True)],
+    "BANKNIFTY": [(date(2000, 1, 1), 2, False), (date(2024, 11, 20), 3, True),
+                  (date(2025, 9, 1), 1, True)],
 }
-STRIKE_STEP = {"SENSEX": 100, "NIFTY": 50, "FINNIFTY": 50}
-LOT_SIZE = {"SENSEX": 20, "NIFTY": 65, "FINNIFTY": 60}
+STRIKE_STEP = {"SENSEX": 100, "NIFTY": 50, "FINNIFTY": 50, "BANKNIFTY": 100}
+LOT_SIZE = {"SENSEX": 20, "NIFTY": 65, "FINNIFTY": 60, "BANKNIFTY": 30}
 
 # Simulated wall clock (IST-aware datetime), shared by the patches below.
 _CLOCK: list[datetime] = []
@@ -680,7 +684,7 @@ def main_cli() -> None:
                     help="backtest-only: no new entries in this window (repeatable)")
     ap.add_argument("--skip-signals", default="", metavar="SIG,SIG",
                     help="backtest-only: never enter these signal types, e.g. CE_PIVOT")
-    ap.add_argument("--underlying", default="SENSEX", choices=["SENSEX", "NIFTY", "FINNIFTY"],
+    ap.add_argument("--underlying", default="SENSEX", choices=["SENSEX", "NIFTY", "FINNIFTY", "BANKNIFTY"],
                     help="index to replay (needs research/data/<idx>_1m_full.csv)")
     ap.add_argument("--mode", choices=["SHADOW", "PAPER"], default="SHADOW",
                     help="SHADOW = modelled option premiums (default); PAPER = the bot's "

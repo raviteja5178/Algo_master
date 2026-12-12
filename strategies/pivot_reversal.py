@@ -58,7 +58,8 @@ MINTICK = 0.05  # SENSEX index tick — Pine's syminfo.mintick floor on risk
 def grid_ladder(levels, side: str, entry: float, atr: float,
                 min_gap_atr: float = 0.0,
                 band: tuple[float, float, float] | None = None,
-                pad: bool = True) -> list[float]:
+                pad: bool = True,
+                keep_near: bool = False) -> list[float]:
     """Every pivot-grid level ahead of ``entry`` in the trade direction, nearest first.
 
     CE -> P/R1..R5 above entry (ascending), PE -> P/S1..S5 below (descending).
@@ -70,23 +71,30 @@ def grid_ladder(levels, side: str, entry: float, atr: float,
     unusually small / large gap on the day does not break the profit-lock relay.
     ``pad=False`` skips the average-step padding, so an empty result still means "no real
     pivot level ahead" (used by the re-entry room check).
+    ``keep_near=True`` never drops the nearest level for being close to the entry: every pivot
+    level ahead is a lock point, even one a few points away (the min-gap rules then only
+    apply between the later levels).
     """
     names = ("pivot", "r1", "r2", "r3", "r4", "r5", "s1", "s2", "s3", "s4", "s5")
     grid = sorted({float(getattr(levels, n, 0.0) or 0.0) for n in names} - {0.0})
     gap = max(0.0, min_gap_atr) * max(0.0, atr)
     if band is not None:
         gap = max(gap, band[0])
+    if keep_near:
+        gap = 0.0
     if side == "CE":
         ahead = [lv for lv in grid if lv >= entry + max(gap, MINTICK)]
     else:
         ahead = sorted((lv for lv in grid if lv <= entry - max(gap, MINTICK)), reverse=True)
     if band is None:
         return ahead
-    return _normalise_ladder(ahead, side, entry, band, min_levels=3 if pad else 0)
+    return _normalise_ladder(ahead, side, entry, band, min_levels=3 if pad else 0,
+                             keep_first=keep_near)
 
 
 def _normalise_ladder(ahead: list[float], side: str, entry: float,
-                      band: tuple[float, float, float], min_levels: int = 3) -> list[float]:
+                      band: tuple[float, float, float], min_levels: int = 3,
+                      keep_first: bool = False) -> list[float]:
     """Make every step of the profit-lock ladder 'normal' for the index.
 
     * a level closer than ``min_gap`` to the previous lock point is dropped (too near),
@@ -99,7 +107,7 @@ def _normalise_ladder(ahead: list[float], side: str, entry: float,
     out: list[float] = []
     prev = entry
     for lv in ahead:
-        if abs(lv - prev) < lo:
+        if abs(lv - prev) < lo and not (keep_first and not out):
             continue
         while abs(lv - prev) > hi:
             prev += sgn * avg
@@ -114,12 +122,13 @@ def _normalise_ladder(ahead: list[float], side: str, entry: float,
 
 def grid_targets(levels, side: str, entry: float, atr: float,
                  min_gap_atr: float = 0.0,
-                 band: tuple[float, float, float] | None = None) -> tuple[float, float, float] | None:
+                 band: tuple[float, float, float] | None = None,
+                 keep_near: bool = False) -> tuple[float, float, float] | None:
     """Next three pivot-grid levels ahead of ``entry`` (T1, T2, T3).
 
     Returns None when fewer than three levels remain (caller falls back to ATR trail).
     """
-    ahead = grid_ladder(levels, side, entry, atr, min_gap_atr, band)
+    ahead = grid_ladder(levels, side, entry, atr, min_gap_atr, band, keep_near=keep_near)
     return (ahead[0], ahead[1], ahead[2]) if len(ahead) >= 3 else None
 
 
@@ -149,7 +158,12 @@ class PineReversalEngine:
         day_reset: bool = True,
         carry: bool = False,
         resignal: str | bool = 'off',
+        tick_ema_buf_atr: float = 0.0,
     ) -> None:
+        # A tick preview only fires when price is on the right side of the live EMA by at
+        # least this many ATRs.  Pine itself judges the EMA at the bar CLOSE; a tick that
+        # merely brushes the EMA intrabar (and closes back above it) is not a Pine signal.
+        self.tick_ema_buf_atr = max(0.0, float(tick_ema_buf_atr))
         # While the bot is flat, a fresh swing-level break on the SAME side as Pine's still-open
         # virtual position (e.g. a 12:05 breakout after the 09:50 trade exited on its trail):
         #   'off'  - blocked (pure Pine rule)
@@ -235,6 +249,7 @@ class PineReversalEngine:
             day_reset=settings.PIVOT_PINE_DAY_RESET,
             carry=settings.PIVOT_PINE_CARRY,
             resignal=settings.PIVOT_PINE_RESIGNAL,
+            tick_ema_buf_atr=getattr(settings, "PIVOT_PINE_TICK_EMA_BUF_ATR", 0.0),
         )
 
     # ── public API ────────────────────────────────────────────────────────────
@@ -248,6 +263,20 @@ class PineReversalEngine:
         for i in range(len(candles)):
             self._step(candles, i, ema_arr[i], atr_arr[i], "BAR_CLOSE")
         self._finish(candles, ema_arr, atr_arr)
+
+    def rebuild(self, candles: Sequence[Candle]) -> None:
+        """Re-derive Pine's state from corrected history, keeping the bot's own bookkeeping.
+
+        Used after a feed outage once the tick-built candles were repaired from broker
+        history: swing levels, arm flags and the virtual position come from the repaired
+        bars, while what the bot itself already traded (tick entries, extra entries,
+        re-entry allowance) is carried over so nothing fires twice.  Emits nothing.
+        """
+        keep = (self._tick_taken, self._extra_used, dict(self._re_used),
+                dict(self._last_best), self.reentry, self._tick_seen, self._tick_seen_bar)
+        self.warm_up(candles)
+        (self._tick_taken, self._extra_used, self._re_used,
+         self._last_best, self.reentry, self._tick_seen, self._tick_seen_bar) = keep
 
     def snapshot(self) -> dict:
         """JSON-able copy of Pine's `var` state, for restart recovery.
@@ -431,8 +460,9 @@ class PineReversalEngine:
             if self._ema_prev is None:
                 return None
             ema_live = self._k * price + (1.0 - self._k) * self._ema_prev
-            long_ok = price > ema_live
-            short_ok = price < ema_live
+            buf = self.tick_ema_buf_atr * self._atr_prev
+            long_ok = price > ema_live + buf
+            short_ok = price < ema_live - buf
         else:
             long_ok = short_ok = True
         open_ = bar_open if bar_open and bar_open > 0 else price

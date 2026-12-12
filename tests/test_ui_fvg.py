@@ -12,6 +12,40 @@ import pytz
 from utils.time_utils import IST
 
 
+def _kite_history(daily, h, l, c):
+    """Kite mock: daily bars for interval='day', and a 1-minute session whose H/L/C are h/l/c."""
+    def fake(*args, **kw):
+        interval = kw.get("interval") or (args[3] if len(args) > 3 else None)
+        if interval == "minute":
+            return [{"date": datetime(2026, 1, 1, 9, 15), "open": h, "high": h, "low": l, "close": l},
+                    {"date": datetime(2026, 1, 1, 15, 29), "open": c, "high": c, "low": c, "close": c}]
+        return daily
+    return fake
+
+
+def test_api_fvg_cpr_uses_1m_close_not_bad_daily_close():
+    """Kite's daily close can be wrong for NSE indices: CPR/pivots must use the 1m-rebuilt close."""
+    from ui.app import app
+
+    today = datetime.now(IST).date()
+    d = [today - timedelta(days=n) for n in (3, 2, 1)]
+    daily = [{"date": datetime(x.year, x.month, x.day), "open": 1, "high": 25820.0,
+              "low": 25480.75, "close": 25648.5, "volume": 1} for x in d]   # bad daily close
+    mock_kite = MagicMock()
+    mock_kite.historical_data.side_effect = _kite_history(daily, 25820.0, 25480.75, 25613.65)
+
+    with patch("ui.app._get_kite_safe", return_value=mock_kite):
+        data = app.test_client().get("/api/fvg").get_json()
+
+    assert "error" not in data
+    assert data["prev_ohlc"]["close"] == 25613.65
+    assert data["cpr"]["pivot"] == 25638.13
+    assert data["cpr"]["tc"] == 25650.38
+    assert data["cpr"]["bc"] == 25625.89
+    assert data["cpr"]["width"] == 24.48
+    assert data["pivot_levels"]["pivot"] == 25638.13
+
+
 def test_api_fvg_excludes_today_forming_candle():
     from ui.app import app
 
@@ -32,7 +66,7 @@ def test_api_fvg_excludes_today_forming_candle():
     ]
 
     mock_kite = MagicMock()
-    mock_kite.historical_data.return_value = mock_candles
+    mock_kite.historical_data.side_effect = _kite_history(mock_candles, 72000.0, 71000.0, 71500.0)
 
     with patch("ui.app._get_kite_safe", return_value=mock_kite):
         client = app.test_client()

@@ -1107,6 +1107,13 @@ PIVOT_PINE_USE_ATR_SL: bool       = _getbool("PIVOT_PINE_USE_ATR_SL", False)  # 
 PIVOT_PINE_ATR_MULT: float        = _getfloat("PIVOT_PINE_ATR_MULT", 1.5)
 # Take the breakout the moment price crosses the level instead of at bar close.
 PIVOT_PINE_TICK_ENTRY: bool       = _getbool("PIVOT_PINE_TICK_ENTRY", True)
+# Pine judges close-vs-EMA50 at the bar CLOSE.  A tick preview therefore needs price to
+# be on the right side of the live EMA by at least this many ATRs, so a wick that only
+# brushes the EMA (and closes back across it) is not traded.  0 = old behaviour.
+PIVOT_PINE_TICK_EMA_BUF_ATR: float = _getfloat("PIVOT_PINE_TICK_EMA_BUF_ATR", 0.25)
+# No index tick for this many seconds = feed outage.  Tick previews are then blocked
+# and the tick-built candles are repaired from broker history at the next bar close.
+PIVOT_PINE_FEED_GAP_SECONDS: float = _getfloat("PIVOT_PINE_FEED_GAP_SECONDS", 30.0)
 # Skip signals whose swing stop is wider than N x ATR (0 = off).  A stale swing
 # level can sit 800+ index points away; that is not a tradeable option stop.
 PIVOT_PINE_MAX_RISK_ATR: float    = _getfloat("PIVOT_PINE_MAX_RISK_ATR", 4.0)
@@ -1189,6 +1196,14 @@ PIVOT_MAX_PEAK_FALLBACK_ATR: float = max(0.0, _getfloat("PIVOT_MAX_PEAK_FALLBACK
 
 # Grid levels closer than this x ATR to the entry are skipped as targets.
 PIVOT_PINE_GRID_MIN_GAP_ATR: float = _getfloat("PIVOT_PINE_GRID_MIN_GAP_ATR", 0.5)
+# PIVOT_PINE_GRID_KEEP_NEAR: the nearest pivot level ahead of entry is ALWAYS the first lock point,
+# even when it is closer than the min-gap rules above (e.g. entry 16 pts under R1).  Later levels
+# still follow the gap rules.
+PIVOT_PINE_GRID_KEEP_NEAR: bool = _getbool("PIVOT_PINE_GRID_KEEP_NEAR", True)
+# PIVOT_PINE_GRID_LOCK_PCT: two-step level lock.  Step 1 - level cleared: stop = level -/+ buffer
+# (room to run).  Step 2 - once price has covered this fraction of the way from that level to the
+# NEXT level, the stop tightens to the level itself.  0.35 = 35%.  0 = off (buffer floor only).
+PIVOT_PINE_GRID_LOCK_PCT: float = min(1.0, max(0.0, _getfloat("PIVOT_PINE_GRID_LOCK_PCT", 0.35)))
 # ── Grid gap normalisation ───────────────────────────────────────────────────
 # Fibonacci pivot gaps scale with the previous day's range, so on some days the gap between
 # two levels (entry->R1, R1->R2 ...) is unusually big or tiny.  With NORMALIZE on, every gap
@@ -1224,9 +1239,67 @@ def pivot_grid_gap_band(underlying: str | None = None) -> tuple[float, float, fl
     avg = globals().get(f"PIVOT_PINE_GRID_GAP_AVG_{key}", 0.0)
     return (lo, hi, avg) if avg > 0 and hi >= lo else None
 
+# ── Premium profit lock (separate layer, runs alongside the pivot-level ladder) ─────────────
+# Once the OPTION premium has gained this many points over the entry fill, the profit is locked at
+# exactly that gain.  The trade then runs freely along the ladder and exits only if the premium
+# comes back to the locked gain.  Per index; 0 turns it off for that index.
+PIVOT_PREMIUM_LOCK: bool = _getbool("PIVOT_PREMIUM_LOCK", True)
+PIVOT_PREMIUM_LOCK_SENSEX:    float = _getfloat("PIVOT_PREMIUM_LOCK_SENSEX",    200.0)
+PIVOT_PREMIUM_LOCK_BANKNIFTY: float = _getfloat("PIVOT_PREMIUM_LOCK_BANKNIFTY", 200.0)
+PIVOT_PREMIUM_LOCK_NIFTY:     float = _getfloat("PIVOT_PREMIUM_LOCK_NIFTY",      70.0)
+PIVOT_PREMIUM_LOCK_FINNIFTY:  float = _getfloat("PIVOT_PREMIUM_LOCK_FINNIFTY",  120.0)
+# Initial (first-step) premium lock, below the main lock above.  Once the option gains this many
+# points the gain is locked; if it later reaches the main lock, the lock moves up to that.
+# 0 = no initial step for that index (main lock only).
+PIVOT_PREMIUM_LOCK_INITIAL_SENSEX:    float = _getfloat("PIVOT_PREMIUM_LOCK_INITIAL_SENSEX",    30.0)
+PIVOT_PREMIUM_LOCK_INITIAL_BANKNIFTY: float = _getfloat("PIVOT_PREMIUM_LOCK_INITIAL_BANKNIFTY",  0.0)
+PIVOT_PREMIUM_LOCK_INITIAL_NIFTY:     float = _getfloat("PIVOT_PREMIUM_LOCK_INITIAL_NIFTY",     10.0)
+PIVOT_PREMIUM_LOCK_INITIAL_FINNIFTY:  float = _getfloat("PIVOT_PREMIUM_LOCK_INITIAL_FINNIFTY",   0.0)
+
+
+def pivot_premium_lock_pts(underlying: str | None = None) -> float:
+    """Premium-gain (option points) that arms the premium lock for *underlying*; 0 = off."""
+    if not PIVOT_PREMIUM_LOCK:
+        return 0.0
+    key = normalize_index_name(underlying if underlying is not None else UNDERLYING)
+    return max(0.0, float(globals().get(f"PIVOT_PREMIUM_LOCK_{key}", 0.0)))
+
+
+def pivot_premium_lock_steps(underlying: str | None = None) -> list[float]:
+    """Ascending premium-lock steps (option points) for *underlying*: [initial, main]; [] = off."""
+    if not PIVOT_PREMIUM_LOCK:
+        return []
+    key = normalize_index_name(underlying if underlying is not None else UNDERLYING)
+    vals = (globals().get(f"PIVOT_PREMIUM_LOCK_INITIAL_{key}", 0.0),
+            globals().get(f"PIVOT_PREMIUM_LOCK_{key}", 0.0))
+    return sorted({float(v) for v in vals if v and float(v) > 0})
+
+
 PIVOT_PINE_REQUIRE_CANDLE_COLOR: bool     = _getbool("PIVOT_PINE_REQUIRE_CANDLE_COLOR", False)
 PIVOT_PINE_MAX_REJECTION_WICK_PCT: float  = _getfloat("PIVOT_PINE_MAX_REJECTION_WICK_PCT", 0.0)
 PIVOT_PINE_MAX_REJECTION_WICK_ATR: float  = _getfloat("PIVOT_PINE_MAX_REJECTION_WICK_ATR", 0.0)
+
+# Cooldown after a stop-out: block any new Pine entry (same side re-entry OR flip)
+# on the same underlying for N seconds after an exit whose reason is in
+# PIVOT_PINE_STOP_COOLDOWN_REASONS. 0 disables. (Backtest 19 Nov-7 Dec: the 14
+# entries taken <=3 min after a stop lost Rs 22.5k.)
+PIVOT_PINE_STOP_COOLDOWN_SECONDS: int     = _getint("PIVOT_PINE_STOP_COOLDOWN_SECONDS", 180)
+PIVOT_PINE_STOP_COOLDOWN_REASONS: tuple   = tuple(
+    r.strip().upper() for r in _get(
+        "PIVOT_PINE_STOP_COOLDOWN_REASONS",
+        "PIVOT_SL_HIT,PIVOT_TSL_HIT,STOP_HIT,SL_FILLED_AT_EXCHANGE",
+    ).split(",") if r.strip()
+)
+# Minimum intraday ADX (ctx.intraday_regime['adx'], 5m) for a Pine entry. 0 disables.
+# When ADX is not yet available the entry is allowed and PINE_ADX_UNAVAILABLE is logged.
+PIVOT_PINE_MIN_ADX: float                 = _getfloat("PIVOT_PINE_MIN_ADX", 18.0)
+# Block Pine entries while the 5m intraday regime (ctx.intraday_regime) is one of these.
+# Comma list, empty = off.  (19 Nov-8 Dec: the 23 CHOPPY-regime entries lost Rs 17.8k.)
+PIVOT_PINE_BLOCK_REGIMES: tuple           = tuple(
+    r.strip().upper() for r in _get("PIVOT_PINE_BLOCK_REGIMES", "CHOPPY").split(",") if r.strip())
+# Skip RESIGNAL entries (an extra same-direction entry while Pine is still in the move)
+# when this index's last closed trade today made a profit: the move was already banked.
+PIVOT_PINE_SKIP_RESIGNAL_AFTER_WIN: bool  = _getbool("PIVOT_PINE_SKIP_RESIGNAL_AFTER_WIN", True)
 
 
 # ── PDHL (Previous Day High/Low) Breakout strategy ───────────────────────────
